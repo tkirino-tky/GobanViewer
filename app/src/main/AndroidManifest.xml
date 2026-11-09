@@ -17,7 +17,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.GobanViewer"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="true"
+        tools:replace="android:allowBackup,android:fullBackupContent"> <!-- ★ この行を追加して外部ライブラリとの競合を回避 -->
 
         <activity
             android:name=".MainActivity"

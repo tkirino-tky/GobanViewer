@@ -66,4 +66,18 @@ dependencies {
 
     // OkHttp の追加
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // OkHttp の追加
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // OpenCV Android SDK (Maven Central公開版)
+    implementation("org.opencv:opencv:4.9.0")
+    // 既存の依存関係...
+    implementation(platform(libs.androidx.compose.bom))
+    // ...（中略）...
+
+    // OkHttp の追加
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // ★ TensorFlow Lite の追加
+    implementation("org.tensorflow:tensorflow-lite:2.14.0")
 }
