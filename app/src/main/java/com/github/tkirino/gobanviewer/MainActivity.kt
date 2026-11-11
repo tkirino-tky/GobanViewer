@@ -1,45 +1,55 @@
+// ファイル名: com/github/tkirino/gobanviewer/MainActivity.kt
 package com.github.tkirino.gobanviewer
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.os.Bundle
 import android.util.Log
-import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.*
-import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.core.ImageProxy
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.github.tkirino.gobanviewer.camera.CameraManager
+import com.github.tkirino.gobanviewer.network.NetworkClient
 import com.github.tkirino.gobanviewer.ui.theme.GobanViewerTheme
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var cameraExecutor: ExecutorService
-    private var imageCapture: ImageCapture? = null
     private var previewViewInstance: PreviewView? = null
+    private lateinit var cameraManager: CameraManager
+
+    // NetworkClientの初期化
+    private val networkClient = NetworkClient { success, message ->
+        Log.d("MainActivity", message)
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -65,7 +75,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     MainScreen(
                         onStartServerClicked = {
-                            sendReadySignal()
+                            triggerStartAction()
                         }
                     )
                 }
@@ -73,33 +83,95 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCamera() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
+    private fun initCamera(viewFinder: PreviewView) {
+        // CameraManagerの初期化（MainActivityをLifecycleOwnerとして渡すためthisを指定）
+        cameraManager = CameraManager(this, this, viewFinder, cameraExecutor)
+        cameraManager.startCamera { errorMsg ->
+            Log.e("MainActivity", errorMsg)
+            Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+        }
+    }
 
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewViewInstance?.surfaceProvider)
+    private fun triggerStartAction() {
+        if (!::cameraManager.isInitialized) {
+            Toast.makeText(this, "カメラが初期化されていません", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // カメラから実画像をキャプチャ
+        cameraManager.takePicture(
+            onSuccess = { imageProxy ->
+                try {
+                    // ImageProxyをBitmapに変換
+                    val bitmap = imageProxyToBitmap(imageProxy)
+                    imageProxy.close() // 必ず閉じます
+
+                    if (bitmap != null) {
+                        // 1. プレビュー用JPEGバイト配列の生成 (品質80%)
+                        val jpegStream = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 80, jpegStream)
+                        val jpegBytes = jpegStream.toByteArray()
+
+                        // 2. 1000x1000盤面用PNGバイト配列の生成 (正方形トリミング ＆ 1000x1000リサイズ)
+                        val squareBitmap = cropToSquareAndResize(bitmap, 1000)
+                        val pngStream = ByteArrayOutputStream()
+                        squareBitmap.compress(Bitmap.CompressFormat.PNG, 100, pngStream)
+                        val pngBytes = pngStream.toByteArray()
+
+                        // 3. サーバーへマルチパート送信
+                        networkClient.sendStartWithImages(jpegBytes, pngBytes)
+                    } else {
+                        Toast.makeText(this, "画像のBitmap変換に失敗しました", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    imageProxy.close()
+                    Log.e("MainActivity", "画像処理エラー: ${e.message}")
+                }
+            },
+            onError = { errorMsg ->
+                Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
             }
+        )
+    }
 
-            imageCapture = ImageCapture.Builder().build()
-            val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+    /**
+     * ImageProxyからBitmapへ変換するヘルパー関数
+     */
+    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+        val buffer = image.planes[0].buffer
+        val bytes = ByteArray(buffer.remaining())
+        buffer.get(bytes)
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return nilCheck(null)
 
-            try {
-                cameraProvider.unbindAll()
-                val camera = cameraProvider.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture
-                )
-                camera.cameraControl.setZoomRatio(1.0f)
-            } catch (exc: Exception) {
-                Log.e("GobanViewer", "Use case binding failed", exc)
-            }
-        }, ContextCompat.getMainExecutor(this))
+        // 必要に応じて回転補正 (CameraXの画像向き調整)
+        val rotationDegrees = image.imageInfo.rotationDegrees
+        if (rotationDegrees != 0) {
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }
+        return bitmap
+    }
+
+    private fun nilCheck(b: Bitmap?): Bitmap? = b
+
+    /**
+     * 画像の中央を正方形に切り抜き、指定サイズ（例: 1000x1000）にリサイズする
+     */
+    private fun cropToSquareAndResize(bitmap: Bitmap, targetSize: Int): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+        val minDim = minOf(width, height)
+        val startX = (width - minDim) / 2
+        val startY = (height - minDim) / 2
+
+        // 中央正方形に切り抜き
+        val squareBitmap = Bitmap.createBitmap(bitmap, startX, startY, minDim, minDim)
+        // 1000x1000にリサイズ
+        return Bitmap.createScaledBitmap(squareBitmap, targetSize, targetSize, true)
     }
 
     @Composable
     fun MainScreen(onStartServerClicked: () -> Unit) {
-        val context = LocalContext.current
         val configuration = LocalConfiguration.current
         val screenWidthDp = configuration.screenWidthDp.dp
 
@@ -124,7 +196,7 @@ class MainActivity : ComponentActivity() {
                         PreviewView(ctx).apply {
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                             previewViewInstance = this
-                            startCamera()
+                            initCamera(this) // カメラ初期化を紐付け
                         }
                     }
                 )
@@ -138,34 +210,10 @@ class MainActivity : ComponentActivity() {
                 contentAlignment = Alignment.BottomCenter
             ) {
                 Button(
-                    onClick = {
-                        CoroutineScope(Dispatchers.Main).launch {
-                            onStartServerClicked()
-                        }
-                        Toast.makeText(context, "Ready信号を送信しました", Toast.LENGTH_SHORT).show()
-                    }
+                    onClick = { onStartServerClicked() }
                 ) {
                     Text(text = "サーバー起動 (START)")
                 }
-            }
-        }
-    }
-
-    private fun sendReadySignal() {
-        val serverUrl = "http://192.168.40.120:8080/ready"
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val client = OkHttpClient()
-                val request = Request.Builder().url(serverUrl).get().build()
-                client.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        Log.d("GobanViewer", "Ready signal sent successfully!")
-                    } else {
-                        Log.e("GobanViewer", "Server returned error: ${response.code}")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("GobanViewer", "Failed to send Ready signal: ${e.message}")
             }
         }
     }

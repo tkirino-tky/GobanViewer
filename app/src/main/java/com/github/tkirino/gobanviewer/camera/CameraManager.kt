@@ -1,8 +1,8 @@
+// ファイル名: app/src/main/java/com/github/tkirino/gobanviewer/camera/CameraManager.kt
 package com.github.tkirino.gobanviewer.camera
 
 import android.content.Context
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.ComponentActivity // ← AppCompatActivityの代わりにこちらをインポート
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -15,15 +15,12 @@ import java.util.concurrent.ExecutorService
 
 class CameraManager(
     private val context: Context,
-    private val activity: AppCompatActivity,
+    private val activity: ComponentActivity, // ← ここを ComponentActivity に変更[cite: 6]
     private val viewFinder: PreviewView,
     private val cameraExecutor: ExecutorService
 ) {
     private var imageCapture: ImageCapture? = null
 
-    /**
-     * カメラの起動とプレビュー・キャプチャユースケースのバインド
-     */
     fun startCamera(onError: (String) -> Unit) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
@@ -51,9 +48,6 @@ class CameraManager(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    /**
-     * メモリ上で画像をキャプチャする
-     */
     fun takePicture(
         onSuccess: (ImageProxy) -> Unit,
         onError: (String) -> Unit
