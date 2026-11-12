@@ -6,8 +6,6 @@ import android.os.Looper
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -21,27 +19,10 @@ class NetworkClient(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
-     * プレビュー用JPEGと1000x1000盤面PNGをマルチパート形式でPCへHTTP POST送信する
+     * PCへ Ready 信号（準備完了通知）をHTTP POST送信する
      */
-    fun sendStartWithImages(
-        jpegByteArray: ByteArray,
-        pngByteArray: ByteArray,
-        pcUrl: String = "http://192.168.40.120:8080/start"
-    ) {
-        val requestBody = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart(
-                "jpeg",
-                "preview.jpg",
-                jpegByteArray.toRequestBody("image/jpeg".toMediaTypeOrNull())
-            )
-            .addFormDataPart(
-                "png",
-                "board_1000.png",
-                pngByteArray.toRequestBody("image/png".toMediaTypeOrNull())
-            )
-            .build()
-
+    fun sendReadySignal(pcUrl: String = "http://192.168.40.120:8080/ready") {
+        val requestBody = "".toRequestBody("text/plain".toMediaType())
         val request = Request.Builder()
             .url(pcUrl)
             .post(requestBody)
@@ -50,7 +31,7 @@ class NetworkClient(
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    onResponseCallback(false, "PC送信失敗: ${e.message}")
+                    onResponseCallback(false, "PCへのReady信号送信失敗: ${e.message}")
                 }
             }
 
@@ -58,38 +39,7 @@ class NetworkClient(
                 response.use {
                     mainHandler.post {
                         if (response.isSuccessful) {
-                            onResponseCallback(true, "PCへのStart信号＆画像送信成功！ (${response.code})")
-                        } else {
-                            onResponseCallback(false, "PC側エラー応答: ${response.code}")
-                        }
-                    }
-                }
-            }
-        })
-    }
-
-    /**
-     * 互換性のための従来メソッド（必要に応じて利用）
-     */
-    fun sendPngToPC(pngByteArray: ByteArray, pcUrl: String = "http://192.168.40.120:8080/upload") {
-        val requestBody = pngByteArray.toRequestBody("image/png".toMediaType())
-        val request = Request.Builder()
-            .url(pcUrl)
-            .post(requestBody)
-            .build()
-
-        httpClient.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                mainHandler.post {
-                    onResponseCallback(false, "PC送信失敗: ${e.message}")
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    mainHandler.post {
-                        if (response.isSuccessful) {
-                            onResponseCallback(true, "PCへの送信成功！ (${response.code})")
+                            onResponseCallback(true, "PCへ Ready 信号を送信しました！ (${response.code})")
                         } else {
                             onResponseCallback(false, "PC側エラー応答: ${response.code}")
                         }

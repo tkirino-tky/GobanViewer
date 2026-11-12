@@ -1,3 +1,4 @@
+// app/src/main/java/com/github/tkirino/gobanviewer/utils/ImageUtils.kt
 package com.github.tkirino.gobanviewer.utils
 
 import android.graphics.Bitmap
@@ -11,17 +12,42 @@ object ImageUtils {
     /**
      * ImageProxy から Bitmap を生成し、適切な向きに回転補正する
      */
-    fun imageProxyToBitmap(image: ImageProxy): Bitmap {
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+        val format = image.format
 
-        val rotationDegrees = image.imageInfo.rotationDegrees
-        if (rotationDegrees == 0) return bitmap
+        // RGBA_8888 形式（ImageAnalysisからのロスレスフレーム）の場合の処理
+        if (image.planes.size == 1 && (format == android.graphics.PixelFormat.RGBA_8888 || image.planes[0].pixelStride == 4)) {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            buffer.rewind()
 
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            val width = image.width
+            val height = image.height
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.copyPixelsFromBuffer(buffer)
+
+            val rotationDegrees = image.imageInfo.rotationDegrees
+            if (rotationDegrees == 0) return bitmap
+
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            return Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true)
+        }
+
+        // 従来の JPEG / 圧縮形式（ImageCapture用）のフォールバック
+        try {
+            val buffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+
+            val rotationDegrees = image.imageInfo.rotationDegrees
+            if (rotationDegrees == 0) return bitmap
+
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (e: Exception) {
+            return null
+        }
     }
 
     /**

@@ -2,8 +2,9 @@
 package com.github.tkirino.gobanviewer.camera
 
 import android.content.Context
-import androidx.activity.ComponentActivity // ← AppCompatActivityの代わりにこちらをインポート
+import androidx.activity.ComponentActivity
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -15,13 +16,17 @@ import java.util.concurrent.ExecutorService
 
 class CameraManager(
     private val context: Context,
-    private val activity: ComponentActivity, // ← ここを ComponentActivity に変更[cite: 6]
+    private val activity: ComponentActivity,
     private val viewFinder: PreviewView,
     private val cameraExecutor: ExecutorService
 ) {
     private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
 
-    fun startCamera(onError: (String) -> Unit) {
+    fun startCamera(
+        onFrameAnalyzed: (ImageProxy) -> Unit,
+        onError: (String) -> Unit
+    ) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
 
         cameraProviderFuture.addListener({
@@ -34,12 +39,25 @@ class CameraManager(
                 }
 
             imageCapture = ImageCapture.Builder().build()
+
+            // リアルタイム画像解析（ImageAnalysis）の設定
+            imageAnalysis = ImageAnalysis.Builder()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888) // ★追加: 劣化のないRGBA形式で取得
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { analysis ->
+                    analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                        onFrameAnalyzed(imageProxy)
+                    }
+                }
+
             val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
             try {
                 cameraProvider.unbindAll()
+                // preview, imageCapture に加えて imageAnalysis をバインド
                 cameraProvider.bindToLifecycle(
-                    activity, cameraSelector, preview, imageCapture
+                    activity, cameraSelector, preview, imageCapture, imageAnalysis
                 )
             } catch (exc: Exception) {
                 onError("カメラの起動に失敗しました: ${exc.message}")

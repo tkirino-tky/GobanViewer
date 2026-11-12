@@ -1,19 +1,15 @@
-// ファイル名: com/github/tkirino/gobanviewer/MainActivity.kt
 package com.github.tkirino.gobanviewer
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.ImageProxy
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,19 +19,26 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.github.tkirino.gobanreader.vision.YoloCornerDetector
 import com.github.tkirino.gobanviewer.camera.CameraManager
+import com.github.tkirino.gobanviewer.network.HttpServerManager
 import com.github.tkirino.gobanviewer.network.NetworkClient
 import com.github.tkirino.gobanviewer.ui.theme.GobanViewerTheme
-import java.io.ByteArrayOutputStream
+import com.github.tkirino.gobanviewer.utils.ImageUtils
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.channels.FileChannel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -44,9 +47,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var cameraExecutor: ExecutorService
     private var previewViewInstance: PreviewView? = null
     private lateinit var cameraManager: CameraManager
+    private var httpServerManager: HttpServerManager? = null
 
-    // NetworkClientの初期化
-    private val networkClient = NetworkClient { success, message ->
+    private var yoloCornerDetector: YoloCornerDetector? = null
+    private var cornerInterpreter: Interpreter? = null
+    private val pipelineManager = BoardPipelineManager()
+
+    private var detectedCornersState = mutableStateOf<List<org.opencv.core.Point>?>(null)
+    private var squareSizeState = mutableStateOf(1000f)
+
+    private val networkClient = NetworkClient { _, message ->
         Log.d("MainActivity", message)
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
@@ -61,11 +71,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (!org.opencv.android.OpenCVLoader.initDebug()) {
+            Log.e("MainActivity", "OpenCVの初期化に失敗しました。")
+        }
+
         cameraExecutor = Executors.newSingleThreadExecutor()
+        initYoloDetector()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
+
+        httpServerManager = HttpServerManager(
+            port = 8080,
+            onGetPreview = { null },
+            onGetSnapshot = { null },
+            onCommandReceived = { command ->
+                Log.d("MainActivity", "PCからのコマンド受信: $command")
+            }
+        ).also { it.start() }
 
         setContent {
             GobanViewerTheme {
@@ -74,106 +99,85 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     MainScreen(
-                        onStartServerClicked = {
-                            triggerStartAction()
-                        }
+                        onReadyClicked = { networkClient.sendReadySignal() },
+                        corners = detectedCornersState.value,
+                        squareSize = squareSizeState.value
                     )
                 }
             }
         }
     }
 
-    private fun initCamera(viewFinder: PreviewView) {
-        // CameraManagerの初期化（MainActivityをLifecycleOwnerとして渡すためthisを指定）
-        cameraManager = CameraManager(this, this, viewFinder, cameraExecutor)
-        cameraManager.startCamera { errorMsg ->
-            Log.e("MainActivity", errorMsg)
-            Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+    private fun initYoloDetector() {
+        try {
+            val assetFileDescriptor = assets.openFd("board_corner_model.tflite")
+            val inputStream = FileInputStream(assetFileDescriptor.fileDescriptor)
+            val fileChannel = inputStream.channel
+            val mappedByteBuffer = fileChannel.map(
+                FileChannel.MapMode.READ_ONLY,
+                assetFileDescriptor.startOffset,
+                assetFileDescriptor.declaredLength
+            )
+            cornerInterpreter = Interpreter(mappedByteBuffer)
+            cornerInterpreter?.let {
+                yoloCornerDetector = YoloCornerDetector(it)
+            }
+        } catch (e: Exception) {
+            Log.e("MainActivity", "YoloCornerDetector初期化失敗", e)
         }
     }
 
-    private fun triggerStartAction() {
-        if (!::cameraManager.isInitialized) {
-            Toast.makeText(this, "カメラが初期化されていません", Toast.LENGTH_SHORT).show()
-            return
-        }
+    private fun initCamera(viewFinder: PreviewView) {
+        cameraManager = CameraManager(this, this, viewFinder, cameraExecutor)
 
-        // カメラから実画像をキャプチャ
-        cameraManager.takePicture(
-            onSuccess = { imageProxy ->
+        cameraManager.startCamera(
+            onFrameAnalyzed = { imageProxy ->
                 try {
-                    // ImageProxyをBitmapに変換
-                    val bitmap = imageProxyToBitmap(imageProxy)
-                    imageProxy.close() // 必ず閉じます
+                    val bitmap = ImageUtils.imageProxyToBitmap(imageProxy)
+                    if (bitmap != null && yoloCornerDetector != null) {
+                        val width = bitmap.width
+                        val height = bitmap.height
+                        val squareSize = minOf(width, height).toFloat()
+                        squareSizeState.value = squareSize
 
-                    if (bitmap != null) {
-                        // 1. プレビュー用JPEGバイト配列の生成 (品質80%)
-                        val jpegStream = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 80, jpegStream)
-                        val jpegBytes = jpegStream.toByteArray()
+                        val mat = org.opencv.core.Mat()
+                        org.opencv.android.Utils.bitmapToMat(bitmap, mat)
 
-                        // 2. 1000x1000盤面用PNGバイト配列の生成 (正方形トリミング ＆ 1000x1000リサイズ)
-                        val squareBitmap = cropToSquareAndResize(bitmap, 1000)
-                        val pngStream = ByteArrayOutputStream()
-                        squareBitmap.compress(Bitmap.CompressFormat.PNG, 100, pngStream)
-                        val pngBytes = pngStream.toByteArray()
+                        val corners = pipelineManager.processFrameStep1And2(mat, yoloCornerDetector!!)
 
-                        // 3. サーバーへマルチパート送信
-                        networkClient.sendStartWithImages(jpegBytes, pngBytes)
-                    } else {
-                        Toast.makeText(this, "画像のBitmap変換に失敗しました", Toast.LENGTH_SHORT).show()
+                        runOnUiThread {
+                            detectedCornersState.value = corners
+                        }
+
+                        mat.release()
+                        bitmap.recycle()
                     }
                 } catch (e: Exception) {
+                    Log.e("MainActivity", "フレーム解析エラー: ${e.message}")
+                } finally {
                     imageProxy.close()
-                    Log.e("MainActivity", "画像処理エラー: ${e.message}")
                 }
             },
             onError = { errorMsg ->
+                Log.e("MainActivity", errorMsg)
                 Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
             }
         )
     }
 
-    /**
-     * ImageProxyからBitmapへ変換するヘルパー関数
-     */
-    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return nilCheck(null)
-
-        // 必要に応じて回転補正 (CameraXの画像向き調整)
-        val rotationDegrees = image.imageInfo.rotationDegrees
-        if (rotationDegrees != 0) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        }
-        return bitmap
-    }
-
-    private fun nilCheck(b: Bitmap?): Bitmap? = b
-
-    /**
-     * 画像の中央を正方形に切り抜き、指定サイズ（例: 1000x1000）にリサイズする
-     */
-    private fun cropToSquareAndResize(bitmap: Bitmap, targetSize: Int): Bitmap {
-        val width = bitmap.width
-        val height = bitmap.height
-        val minDim = minOf(width, height)
-        val startX = (width - minDim) / 2
-        val startY = (height - minDim) / 2
-
-        // 中央正方形に切り抜き
-        val squareBitmap = Bitmap.createBitmap(bitmap, startX, startY, minDim, minDim)
-        // 1000x1000にリサイズ
-        return Bitmap.createScaledBitmap(squareBitmap, targetSize, targetSize, true)
-    }
-
     @Composable
-    fun MainScreen(onStartServerClicked: () -> Unit) {
+    fun MainScreen(
+        onReadyClicked: () -> Unit,
+        corners: List<org.opencv.core.Point>?,
+        squareSize: Float
+    ) {
         val configuration = LocalConfiguration.current
         val screenWidthDp = configuration.screenWidthDp.dp
+
+        var viewWidth by remember { mutableStateOf(0f) }
+        var viewHeight by remember { mutableStateOf(0f) }
+
+        val scale = if (viewWidth > 0f && squareSize > 0f) viewWidth / squareSize else 1f
 
         Box(
             modifier = Modifier
@@ -181,13 +185,16 @@ class MainActivity : ComponentActivity() {
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
-            // 画面幅に合わせた1:1の正方形プレビューエリア
             Box(
                 modifier = Modifier
                     .size(screenWidthDp, screenWidthDp)
                     .align(Alignment.Center)
                     .background(Color.DarkGray)
-                    .clipToBounds(),
+                    .clipToBounds()
+                    .onSizeChanged { size ->
+                        viewWidth = size.width.toFloat()
+                        viewHeight = size.height.toFloat()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 AndroidView(
@@ -196,23 +203,40 @@ class MainActivity : ComponentActivity() {
                         PreviewView(ctx).apply {
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                             previewViewInstance = this
-                            initCamera(this) // カメラ初期化を紐付け
+                            initCamera(this)
                         }
                     }
                 )
+
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    if (scale == 0f) return@Canvas
+
+                    fun toOffset(p: org.opencv.core.Point) = Offset(
+                        p.x.toFloat() * scale,
+                        p.y.toFloat() * scale
+                    )
+
+                    if (corners != null && corners.size == 4) {
+                        for (i in corners.indices) {
+                            drawLine(
+                                color = Color.Green,
+                                strokeWidth = 6f,
+                                start = toOffset(corners[i]),
+                                end = toOffset(corners[(i + 1) % corners.size])
+                            )
+                        }
+                    }
+                }
             }
 
-            // 下部の操作ボタン
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = 32.dp),
                 contentAlignment = Alignment.BottomCenter
             ) {
-                Button(
-                    onClick = { onStartServerClicked() }
-                ) {
-                    Text(text = "サーバー起動 (START)")
+                Button(onClick = { onReadyClicked() }) {
+                    Text(text = "READY (準備完了)")
                 }
             }
         }
@@ -220,6 +244,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        httpServerManager?.stop()
+        cornerInterpreter?.close()
         cameraExecutor.shutdown()
     }
 }
