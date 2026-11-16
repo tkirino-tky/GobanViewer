@@ -36,6 +36,7 @@ import com.github.tkirino.gobanviewer.network.HttpServerManager
 import com.github.tkirino.gobanviewer.network.NetworkClient
 import com.github.tkirino.gobanviewer.ui.theme.GobanViewerTheme
 import com.github.tkirino.gobanviewer.utils.ImageUtils
+import org.opencv.core.Mat
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.channels.FileChannel
@@ -55,6 +56,11 @@ class MainActivity : ComponentActivity() {
 
     private var detectedCornersState = mutableStateOf<List<org.opencv.core.Point>?>(null)
     private var squareSizeState = mutableStateOf(1000f)
+
+    // スナップショット配信用に、直近の矩形化済みMatおよびコーナーを保持
+    private var latestRectifiedMat: Mat? = null
+    private var latestCorners: List<org.opencv.core.Point>? = null
+    private val frameLock = Any()
 
     private val networkClient = NetworkClient { _, message ->
         Log.d("MainActivity", message)
@@ -83,10 +89,49 @@ class MainActivity : ComponentActivity() {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
 
+        // HTTPサーバー初期化：プレビューおよびスナップショットのリクエストに対応
         httpServerManager = HttpServerManager(
             port = 8080,
-            onGetPreview = { null },
-            onGetSnapshot = { null },
+            onGetPreview = {
+                var jpegBytes: ByteArray? = null
+                synchronized(frameLock) {
+                    val rectified = latestRectifiedMat
+                    if (rectified != null && !rectified.empty()) {
+                        try {
+                            val mobd = org.opencv.core.MatOfByte()
+                            // JPEG形式にエンコード（品質 80）[cite: 14]
+                            org.opencv.imgcodecs.Imgcodecs.imencode(
+                                ".jpg",
+                                rectified,
+                                mobd,
+                                org.opencv.core.MatOfInt(org.opencv.imgcodecs.Imgcodecs.IMWRITE_JPEG_QUALITY, 80)
+                            )
+                            jpegBytes = mobd.toArray()
+                            mobd.release()
+                        } catch (e: Exception) {
+                            Log.e("MainActivity", "プレビューJPEGエンコードエラー", e)
+                        }
+                    }
+                }
+                jpegBytes
+            },
+            onGetSnapshot = {
+                var pngBytes: ByteArray? = null
+                synchronized(frameLock) {
+                    val rectified = latestRectifiedMat
+                    if (rectified != null && !rectified.empty()) {
+                        try {
+                            val mobd = org.opencv.core.MatOfByte()
+                            org.opencv.imgcodecs.Imgcodecs.imencode(".png", rectified, mobd)
+                            pngBytes = mobd.toArray()
+                            mobd.release()
+                        } catch (e: Exception) {
+                            Log.e("MainActivity", "スナップショットエンコードエラー", e)
+                        }
+                    }
+                }
+                pngBytes
+            },
             onCommandReceived = { command ->
                 Log.d("MainActivity", "PCからのコマンド受信: $command")
             }
@@ -143,7 +188,14 @@ class MainActivity : ComponentActivity() {
                         val mat = org.opencv.core.Mat()
                         org.opencv.android.Utils.bitmapToMat(bitmap, mat)
 
-                        val corners = pipelineManager.processFrameStep1And2(mat, yoloCornerDetector!!)
+                        // 統一されたパイプライン処理の実行
+                        val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(mat, yoloCornerDetector!!)
+
+                        synchronized(frameLock) {
+                            latestRectifiedMat?.release()
+                            latestRectifiedMat = rectifiedMat
+                            latestCorners = corners
+                        }
 
                         runOnUiThread {
                             detectedCornersState.value = corners
@@ -247,5 +299,8 @@ class MainActivity : ComponentActivity() {
         httpServerManager?.stop()
         cornerInterpreter?.close()
         cameraExecutor.shutdown()
+        synchronized(frameLock) {
+            latestRectifiedMat?.release()
+        }
     }
 }

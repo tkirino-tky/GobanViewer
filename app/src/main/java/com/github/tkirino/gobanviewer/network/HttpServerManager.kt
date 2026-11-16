@@ -49,7 +49,6 @@ class HttpServerManager(
             val method = tokens[0]
             val path = tokens[1]
 
-            // ヘッダーの読み飛ばし
             var line: String
             var contentLength = 0
             while (reader.readLine().also { line = it } != null && line.isNotEmpty()) {
@@ -61,7 +60,6 @@ class HttpServerManager(
             val outputStream = socket.getOutputStream()
 
             when {
-                // 1. プレビュー用JPEG画像のリクエスト（/preview または互換用の /photo.jpg）
                 method == "GET" && (path == "/preview" || path == "/photo.jpg") -> {
                     val jpegData = onGetPreview()
                     if (jpegData != null) {
@@ -75,7 +73,6 @@ class HttpServerManager(
                     }
                 }
 
-                // 2. 高解像度PNG画像（スナップショット）のリクエスト
                 method == "GET" && path == "/snapshot" -> {
                     val pngData = onGetSnapshot()
                     if (pngData != null) {
@@ -89,15 +86,11 @@ class HttpServerManager(
                     }
                 }
 
-                // 3. 制御コマンド（START / ABORT など）の受信
                 method == "POST" && path == "/command" -> {
                     val bodyChars = CharArray(contentLength)
                     reader.read(bodyChars)
                     val body = String(bodyChars)
-
-                    // コマンド処理を通知
                     onCommandReceived(body)
-
                     sendResponse(outputStream, 200, "OK")
                 }
 
@@ -130,6 +123,7 @@ class HttpServerManager(
         outputStream.write(bytes)
     }
 
+    // 修正箇所: def を fun に変更
     fun stop() {
         isRunning = false
         try {
