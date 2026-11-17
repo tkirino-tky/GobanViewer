@@ -1,3 +1,4 @@
+// ファイル名: app/src/main/java/com/github/tkirino/gobanviewer/MainActivity.kt
 package com.github.tkirino.gobanviewer
 
 import android.Manifest
@@ -57,10 +58,14 @@ class MainActivity : ComponentActivity() {
     private var detectedCornersState = mutableStateOf<List<org.opencv.core.Point>?>(null)
     private var squareSizeState = mutableStateOf(1000f)
 
-    // スナップショット配信用に、直近の矩形化済みMatおよびコーナーを保持
+    // スナップショット配信用に、直近の矩形化済みMatおよびコーナーを保持[cite: 17]
     private var latestRectifiedMat: Mat? = null
     private var latestCorners: List<org.opencv.core.Point>? = null
     private val frameLock = Any()
+
+    // ★ プレビュー配信用の軽量生フレーム（JPEG）を保持する変数とロック
+    private var latestPreviewBytes: ByteArray? = null
+    private val previewLock = Any()
 
     private val networkClient = NetworkClient { _, message ->
         Log.d("MainActivity", message)
@@ -89,31 +94,16 @@ class MainActivity : ComponentActivity() {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
 
-        // HTTPサーバー初期化：プレビューおよびスナップショットのリクエストに対応
+        // HTTPサーバー初期化：プレビュー（生カメラ映像）およびスナップショット（1000x1000）に対応
         httpServerManager = HttpServerManager(
             port = 8080,
             onGetPreview = {
-                var jpegBytes: ByteArray? = null
-                synchronized(frameLock) {
-                    val rectified = latestRectifiedMat
-                    if (rectified != null && !rectified.empty()) {
-                        try {
-                            val mobd = org.opencv.core.MatOfByte()
-                            // JPEG形式にエンコード（品質 80）[cite: 14]
-                            org.opencv.imgcodecs.Imgcodecs.imencode(
-                                ".jpg",
-                                rectified,
-                                mobd,
-                                org.opencv.core.MatOfInt(org.opencv.imgcodecs.Imgcodecs.IMWRITE_JPEG_QUALITY, 80)
-                            )
-                            jpegBytes = mobd.toArray()
-                            mobd.release()
-                        } catch (e: Exception) {
-                            Log.e("MainActivity", "プレビューJPEGエンコードエラー", e)
-                        }
-                    }
+                // ★ プレビュー用には、カメラの生フレームから作成した軽量JPEGを返す
+                var bytes: ByteArray? = null
+                synchronized(previewLock) {
+                    bytes = latestPreviewBytes
                 }
-                jpegBytes
+                bytes
             },
             onGetSnapshot = {
                 var pngBytes: ByteArray? = null
@@ -122,9 +112,21 @@ class MainActivity : ComponentActivity() {
                     if (rectified != null && !rectified.empty()) {
                         try {
                             val mobd = org.opencv.core.MatOfByte()
-                            org.opencv.imgcodecs.Imgcodecs.imencode(".png", rectified, mobd)
+
+                            // ★ RGBA（Bitmap由来）を OpenCV が期待する BGRA に正しく変換して青みを解消
+                            val encodeMat = org.opencv.core.Mat()
+                            if (rectified.channels() == 4) {
+                                org.opencv.imgproc.Imgproc.cvtColor(rectified, encodeMat, org.opencv.imgproc.Imgproc.COLOR_RGBA2BGRA)
+                            } else if (rectified.channels() == 3) {
+                                org.opencv.imgproc.Imgproc.cvtColor(rectified, encodeMat, org.opencv.imgproc.Imgproc.COLOR_RGB2BGR)
+                            } else {
+                                rectified.copyTo(encodeMat)
+                            }
+
+                            org.opencv.imgcodecs.Imgcodecs.imencode(".png", encodeMat, mobd)
                             pngBytes = mobd.toArray()
                             mobd.release()
+                            encodeMat.release()
                         } catch (e: Exception) {
                             Log.e("MainActivity", "スナップショットエンコードエラー", e)
                         }
@@ -179,29 +181,51 @@ class MainActivity : ComponentActivity() {
             onFrameAnalyzed = { imageProxy ->
                 try {
                     val bitmap = ImageUtils.imageProxyToBitmap(imageProxy)
-                    if (bitmap != null && yoloCornerDetector != null) {
-                        val width = bitmap.width
-                        val height = bitmap.height
-                        val squareSize = minOf(width, height).toFloat()
-                        squareSizeState.value = squareSize
+                    if (bitmap != null) {
+                        // ------------------------------------------------------------------
+                        // ★ ルートA：プレビュー配信用に生フレームを軽量なJPEGに分岐・圧縮
+                        // ------------------------------------------------------------------
+                        try {
+                            // 人間の目視確認用として適度なサイズに縮小（例: 幅480px等に調整）
+                            val scaledBitmap = android.graphics.Bitmap.createScaledBitmap(bitmap, 480, 640, true)
+                            val stream = java.io.ByteArrayOutputStream()
+                            scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, stream) // 品質50で軽量化
+                            val jpegBytes = stream.toByteArray()
+                            scaledBitmap.recycle()
 
-                        val mat = org.opencv.core.Mat()
-                        org.opencv.android.Utils.bitmapToMat(bitmap, mat)
-
-                        // 統一されたパイプライン処理の実行
-                        val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(mat, yoloCornerDetector!!)
-
-                        synchronized(frameLock) {
-                            latestRectifiedMat?.release()
-                            latestRectifiedMat = rectifiedMat
-                            latestCorners = corners
+                            synchronized(previewLock) {
+                                latestPreviewBytes = jpegBytes
+                            }
+                        } catch (e: Exception) {
+                            Log.e("MainActivity", "プレビュー用JPEG生成エラー", e)
                         }
 
-                        runOnUiThread {
-                            detectedCornersState.value = corners
-                        }
+                        // ------------------------------------------------------------------
+                        // ★ ルートB：従来通りのYOLO・透視変換パイプライン（1000x1000解析用）[cite: 17]
+                        // ------------------------------------------------------------------
+                        if (yoloCornerDetector != null) {
+                            val width = bitmap.width
+                            val height = bitmap.height
+                            val squareSize = minOf(width, height).toFloat()
+                            squareSizeState.value = squareSize
 
-                        mat.release()
+                            val mat = org.opencv.core.Mat()
+                            org.opencv.android.Utils.bitmapToMat(bitmap, mat)
+
+                            val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(mat, yoloCornerDetector!!)
+
+                            synchronized(frameLock) {
+                                latestRectifiedMat?.release()
+                                latestRectifiedMat = rectifiedMat
+                                latestCorners = corners
+                            }
+
+                            runOnUiThread {
+                                detectedCornersState.value = corners
+                            }
+
+                            mat.release()
+                        }
                         bitmap.recycle()
                     }
                 } catch (e: Exception) {
