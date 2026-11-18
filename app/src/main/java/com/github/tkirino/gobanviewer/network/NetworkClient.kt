@@ -19,9 +19,10 @@ class NetworkClient(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
-     * PCへ Ready 信号（準備完了通知）をHTTP POST送信する
+     * 指定されたPCのIPアドレス（または127.0.0.1など）に対して Ready 信号をHTTP POST送信する
      */
-    fun sendReadySignal(pcUrl: String = "http://192.168.40.120:8080/ready") {
+    fun sendReadySignal(targetIp: String) {
+        val pcUrl = "http://$targetIp:8080/ready"
         val requestBody = "".toRequestBody("text/plain".toMediaType())
         val request = Request.Builder()
             .url(pcUrl)
@@ -31,7 +32,7 @@ class NetworkClient(
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    onResponseCallback(false, "PCへのReady信号送信失敗: ${e.message}")
+                    onResponseCallback(false, "PCへのReady信号送信失敗 (${targetIp}): ${e.message}")
                 }
             }
 
@@ -39,9 +40,9 @@ class NetworkClient(
                 response.use {
                     mainHandler.post {
                         if (response.isSuccessful) {
-                            onResponseCallback(true, "PCへ Ready 信号を送信しました！ (${response.code})")
+                            onResponseCallback(true, "PC(${targetIp})へ Ready 信号を送信しました！ (${response.code})")
                         } else {
-                            onResponseCallback(false, "PC側エラー応答: ${response.code}")
+                            onResponseCallback(false, "PC側エラー応答 (${targetIp}): ${response.code}")
                         }
                     }
                 }

@@ -2,9 +2,12 @@
 package com.github.tkirino.gobanviewer
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,23 +15,26 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.github.tkirino.gobanreader.vision.YoloCornerDetector
@@ -58,19 +64,17 @@ class MainActivity : ComponentActivity() {
     private var detectedCornersState = mutableStateOf<List<org.opencv.core.Point>?>(null)
     private var squareSizeState = mutableStateOf(1000f)
 
-    // スナップショット配信用に、直近の矩形化済みMatおよびコーナーを保持[cite: 17]
     private var latestRectifiedMat: Mat? = null
     private var latestCorners: List<org.opencv.core.Point>? = null
     private val frameLock = Any()
 
-    // ★ プレビュー配信用の軽量生フレーム（JPEG）を保持する変数とロック
     private var latestPreviewBytes: ByteArray? = null
     private val previewLock = Any()
 
-    private val networkClient = NetworkClient { _, message ->
-        Log.d("MainActivity", message)
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-    }
+    private val PREF_NAME = "GobanViewerPrefs"
+    private val KEY_PC_IP = "saved_pc_ip"
+
+    private lateinit var networkClient: NetworkClient
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -94,11 +98,14 @@ class MainActivity : ComponentActivity() {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
 
-        // HTTPサーバー初期化：プレビュー（生カメラ映像）およびスナップショット（1000x1000）に対応
+        networkClient = NetworkClient { success, message ->
+            Log.d("MainActivity", message)
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+
         httpServerManager = HttpServerManager(
             port = 8080,
             onGetPreview = {
-                // ★ プレビュー用には、カメラの生フレームから作成した軽量JPEGを返す
                 var bytes: ByteArray? = null
                 synchronized(previewLock) {
                     bytes = latestPreviewBytes
@@ -112,8 +119,6 @@ class MainActivity : ComponentActivity() {
                     if (rectified != null && !rectified.empty()) {
                         try {
                             val mobd = org.opencv.core.MatOfByte()
-
-                            // ★ RGBA（Bitmap由来）を OpenCV が期待する BGRA に正しく変換して青みを解消
                             val encodeMat = org.opencv.core.Mat()
                             if (rectified.channels() == 4) {
                                 org.opencv.imgproc.Imgproc.cvtColor(rectified, encodeMat, org.opencv.imgproc.Imgproc.COLOR_RGBA2BGRA)
@@ -145,11 +150,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    MainScreen(
-                        onReadyClicked = { networkClient.sendReadySignal() },
-                        corners = detectedCornersState.value,
-                        squareSize = squareSizeState.value
-                    )
+                    MainScreen()
                 }
             }
         }
@@ -182,14 +183,10 @@ class MainActivity : ComponentActivity() {
                 try {
                     val bitmap = ImageUtils.imageProxyToBitmap(imageProxy)
                     if (bitmap != null) {
-                        // ------------------------------------------------------------------
-                        // ★ ルートA：プレビュー配信用に生フレームを軽量なJPEGに分岐・圧縮
-                        // ------------------------------------------------------------------
                         try {
-                            // 人間の目視確認用として適度なサイズに縮小（例: 幅480px等に調整）
                             val scaledBitmap = android.graphics.Bitmap.createScaledBitmap(bitmap, 480, 640, true)
                             val stream = java.io.ByteArrayOutputStream()
-                            scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, stream) // 品質50で軽量化
+                            scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, stream)
                             val jpegBytes = stream.toByteArray()
                             scaledBitmap.recycle()
 
@@ -200,9 +197,6 @@ class MainActivity : ComponentActivity() {
                             Log.e("MainActivity", "プレビュー用JPEG生成エラー", e)
                         }
 
-                        // ------------------------------------------------------------------
-                        // ★ ルートB：従来通りのYOLO・透視変換パイプライン（1000x1000解析用）[cite: 17]
-                        // ------------------------------------------------------------------
                         if (yoloCornerDetector != null) {
                             val width = bitmap.width
                             val height = bitmap.height
@@ -242,18 +236,39 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    fun MainScreen(
-        onReadyClicked: () -> Unit,
-        corners: List<org.opencv.core.Point>?,
-        squareSize: Float
-    ) {
+    fun MainScreen() {
+        val context = LocalContext.current
+        val activity = context as? Activity
+        val prefs = remember { context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE) }
+
+        var savedIp by remember {
+            mutableStateOf(prefs.getString(KEY_PC_IP, "") ?: "")
+        }
+
+        var showIpDialog by remember { mutableStateOf(savedIp.isEmpty()) }
+        var tempIpInput by remember { mutableStateOf(savedIp) }
+
         val configuration = LocalConfiguration.current
         val screenWidthDp = configuration.screenWidthDp.dp
 
         var viewWidth by remember { mutableStateOf(0f) }
         var viewHeight by remember { mutableStateOf(0f) }
+        val scale = if (viewWidth > 0f && squareSizeState.value > 0f) viewWidth / squareSizeState.value else 1f
 
-        val scale = if (viewWidth > 0f && squareSize > 0f) viewWidth / squareSize else 1f
+        var isStreaming by remember { mutableStateOf(false) }
+
+        // 配信中の画面輝度絞り込み（省電力）
+        LaunchedEffect(isStreaming) {
+            activity?.window?.let { window ->
+                val layoutParams = window.attributes
+                if (isStreaming) {
+                    layoutParams.screenBrightness = 0.01f
+                } else {
+                    layoutParams.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
+                window.attributes = layoutParams
+            }
+        }
 
         Box(
             modifier = Modifier
@@ -261,6 +276,7 @@ class MainActivity : ComponentActivity() {
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
+            // カメラプレビュー
             Box(
                 modifier = Modifier
                     .size(screenWidthDp, screenWidthDp)
@@ -292,6 +308,7 @@ class MainActivity : ComponentActivity() {
                         p.y.toFloat() * scale
                     )
 
+                    val corners = detectedCornersState.value
                     if (corners != null && corners.size == 4) {
                         for (i in corners.indices) {
                             drawLine(
@@ -305,15 +322,157 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // 画面上部：ロゴ ＆ タイトルヘッダー（タップでIP変更ダイアログを表示）
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 24.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Surface(
+                    color = Color(0xAA11221B),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp)
+                        .clickable {
+                            tempIpInput = savedIp
+                            showIpDialog = true
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // 白地ロゴ画像をダークテーマに合わせるため色反転フィルターを適用
+                        androidx.compose.foundation.Image(
+                            painter = painterResource(id = R.drawable.goban_viewer_logo),
+                            contentDescription = "Logo",
+                            colorFilter = ColorFilter.colorMatrix(
+                                ColorMatrix(
+                                    floatArrayOf(
+                                        -1f,  0f,  0f,  0f, 255f,
+                                        0f, -1f,  0f,  0f, 255f,
+                                        0f,  0f, -1f,  0f, 255f,
+                                        0f,  0f,  0f,  1f,   0f
+                                    )
+                                )
+                            ),
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "GobanViewer",
+                            color = Color(0xFFD1F7E2),
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = if (savedIp.isNotEmpty()) "[$savedIp]" else "[未設定]",
+                            color = Color(0xFF80CBC4),
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+
+            // 下部コントロールボタン：READY ⇄ ABORT
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = 32.dp),
                 contentAlignment = Alignment.BottomCenter
             ) {
-                Button(onClick = { onReadyClicked() }) {
-                    Text(text = "READY (準備完了)")
+                Button(
+                    onClick = {
+                        if (!isStreaming) {
+                            if (savedIp.isEmpty()) {
+                                tempIpInput = ""
+                                showIpDialog = true
+                            } else {
+                                networkClient.sendReadySignal(savedIp)
+                                isStreaming = true
+                            }
+                        }
+                    },
+                    modifier = Modifier.pointerInput(isStreaming) {
+                        if (isStreaming) {
+                            detectTapGestures(
+                                onLongPress = {
+                                    isStreaming = false
+                                    Toast.makeText(context, "対局記録を中断しました", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (!isStreaming) Color(0xFF4CAF50) else Color(0xFFE53935)
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp)
+                ) {
+                    Text(
+                        text = if (!isStreaming) "READY (準備完了)" else "ABORT (長押しで中断)",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
                 }
+            }
+
+            // IPアドレス設定・切替ダイアログ（USB接続用 127.0.0.1 と Wi-Fi用IPを切り替え可能）
+            if (showIpDialog) {
+                AlertDialog(
+                    onDismissRequest = { if (savedIp.isNotEmpty()) showIpDialog = false },
+                    title = { Text(text = "接続先PCアドレスの設定") },
+                    text = {
+                        Column {
+                            Text(text = "Wi-Fi接続用IPを入力するか、USB接続用プリセットを選択してください。")
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            OutlinedButton(
+                                onClick = {
+                                    tempIpInput = "127.0.0.1"
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("💻 USB接続用 (127.0.0.1) をセット")
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            OutlinedTextField(
+                                value = tempIpInput,
+                                onValueChange = { tempIpInput = it },
+                                label = { Text("PCのIPアドレス (例: 192.168.40.120)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                if (tempIpInput.isNotBlank()) {
+                                    savedIp = tempIpInput.trim()
+                                    prefs.edit().putString(KEY_PC_IP, savedIp).apply()
+                                    showIpDialog = false
+                                    Toast.makeText(context, "接続先を [$savedIp] に保存しました", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "有効なIPを入力してください", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        ) {
+                            Text("保存して適用")
+                        }
+                    },
+                    dismissButton = {
+                        if (savedIp.isNotEmpty()) {
+                            TextButton(onClick = { showIpDialog = false }) {
+                                Text("キャンセル")
+                            }
+                        }
+                    }
+                )
             }
         }
     }
