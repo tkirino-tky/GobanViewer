@@ -206,7 +206,11 @@ class MainActivity : ComponentActivity() {
                             val mat = org.opencv.core.Mat()
                             org.opencv.android.Utils.bitmapToMat(bitmap, mat)
 
-                            val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(mat, yoloCornerDetector!!)
+                            val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(
+                                mat,
+                                yoloCornerDetector!!,
+                                this@MainActivity
+                            )
 
                             synchronized(frameLock) {
                                 latestRectifiedMat?.release()
