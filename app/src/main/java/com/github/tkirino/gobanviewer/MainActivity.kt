@@ -2,35 +2,35 @@
 package com.github.tkirino.gobanviewer
 
 import android.Manifest
-import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -94,7 +94,11 @@ class MainActivity : ComponentActivity() {
         cameraExecutor = Executors.newSingleThreadExecutor()
         initYoloDetector()
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
             requestPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
 
@@ -121,9 +125,17 @@ class MainActivity : ComponentActivity() {
                             val mobd = org.opencv.core.MatOfByte()
                             val encodeMat = org.opencv.core.Mat()
                             if (rectified.channels() == 4) {
-                                org.opencv.imgproc.Imgproc.cvtColor(rectified, encodeMat, org.opencv.imgproc.Imgproc.COLOR_RGBA2BGRA)
+                                org.opencv.imgproc.Imgproc.cvtColor(
+                                    rectified,
+                                    encodeMat,
+                                    org.opencv.imgproc.Imgproc.COLOR_RGBA2BGRA
+                                )
                             } else if (rectified.channels() == 3) {
-                                org.opencv.imgproc.Imgproc.cvtColor(rectified, encodeMat, org.opencv.imgproc.Imgproc.COLOR_RGB2BGR)
+                                org.opencv.imgproc.Imgproc.cvtColor(
+                                    rectified,
+                                    encodeMat,
+                                    org.opencv.imgproc.Imgproc.COLOR_RGB2BGR
+                                )
                             } else {
                                 rectified.copyTo(encodeMat)
                             }
@@ -184,9 +196,14 @@ class MainActivity : ComponentActivity() {
                     val bitmap = ImageUtils.imageProxyToBitmap(imageProxy)
                     if (bitmap != null) {
                         try {
-                            val scaledBitmap = android.graphics.Bitmap.createScaledBitmap(bitmap, 480, 640, true)
+                            val scaledBitmap =
+                                android.graphics.Bitmap.createScaledBitmap(bitmap, 480, 640, true)
                             val stream = java.io.ByteArrayOutputStream()
-                            scaledBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, stream)
+                            scaledBitmap.compress(
+                                android.graphics.Bitmap.CompressFormat.JPEG,
+                                50,
+                                stream
+                            )
                             val jpegBytes = stream.toByteArray()
                             scaledBitmap.recycle()
 
@@ -239,10 +256,10 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     @Composable
     fun MainScreen() {
         val context = LocalContext.current
-        val activity = context as? Activity
         val prefs = remember { context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE) }
 
         var savedIp by remember {
@@ -257,22 +274,10 @@ class MainActivity : ComponentActivity() {
 
         var viewWidth by remember { mutableStateOf(0f) }
         var viewHeight by remember { mutableStateOf(0f) }
-        val scale = if (viewWidth > 0f && squareSizeState.value > 0f) viewWidth / squareSizeState.value else 1f
+        val scale =
+            if (viewWidth > 0f && squareSizeState.value > 0f) viewWidth / squareSizeState.value else 1f
 
         var isStreaming by remember { mutableStateOf(false) }
-
-        // 配信中の画面輝度絞り込み（省電力）
-        LaunchedEffect(isStreaming) {
-            activity?.window?.let { window ->
-                val layoutParams = window.attributes
-                if (isStreaming) {
-                    layoutParams.screenBrightness = 0.01f
-                } else {
-                    layoutParams.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                }
-                window.attributes = layoutParams
-            }
-        }
 
         Box(
             modifier = Modifier
@@ -354,10 +359,10 @@ class MainActivity : ComponentActivity() {
                             colorFilter = ColorFilter.colorMatrix(
                                 ColorMatrix(
                                     floatArrayOf(
-                                        -1f,  0f,  0f,  0f, 255f,
-                                        0f, -1f,  0f,  0f, 255f,
-                                        0f,  0f, -1f,  0f, 255f,
-                                        0f,  0f,  0f,  1f,   0f
+                                        -1f, 0f, 0f, 0f, 255f,
+                                        0f, -1f, 0f, 0f, 255f,
+                                        0f, 0f, -1f, 0f, 255f,
+                                        0f, 0f, 0f, 1f, 0f
                                     )
                                 )
                             ),
@@ -380,39 +385,44 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // 下部コントロールボタン：READY ⇄ ABORT
+            // 下部コントロールボタン：READY（単押し） ⇄ ABORT（長押し）
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = 32.dp),
                 contentAlignment = Alignment.BottomCenter
             ) {
-                Button(
-                    onClick = {
-                        if (!isStreaming) {
-                            if (savedIp.isEmpty()) {
-                                tempIpInput = ""
-                                showIpDialog = true
-                            } else {
-                                networkClient.sendReadySignal(savedIp)
-                                isStreaming = true
-                            }
-                        }
-                    },
-                    modifier = Modifier.pointerInput(isStreaming) {
-                        if (isStreaming) {
-                            detectTapGestures(
-                                onLongPress = {
-                                    isStreaming = false
-                                    Toast.makeText(context, "対局記録を中断しました", Toast.LENGTH_SHORT).show()
+                val buttonShape = RoundedCornerShape(50)
+                val buttonColor = if (!isStreaming) Color(0xFF4CAF50) else Color(0xFFE53935)
+                Box(
+                    modifier = Modifier
+                        .clip(buttonShape)
+                        .background(buttonColor)
+                        .combinedClickable(
+                            onClick = {
+                                if (!isStreaming) {
+                                    if (savedIp.isEmpty()) {
+                                        tempIpInput = ""
+                                        showIpDialog = true
+                                    } else {
+                                        networkClient.sendReadySignal(savedIp)
+                                        isStreaming = true
+                                    }
                                 }
-                            )
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (!isStreaming) Color(0xFF4CAF50) else Color(0xFFE53935)
-                    ),
-                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp)
+                            },
+                            onLongClick = {
+                                if (isStreaming) {
+                                    isStreaming = false
+                                    Toast.makeText(
+                                        context,
+                                        "対局記録を中断しました",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        )
+                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = if (!isStreaming) "READY (準備完了)" else "ABORT (長押しで中断)",
@@ -460,9 +470,17 @@ class MainActivity : ComponentActivity() {
                                     savedIp = tempIpInput.trim()
                                     prefs.edit().putString(KEY_PC_IP, savedIp).apply()
                                     showIpDialog = false
-                                    Toast.makeText(context, "接続先を [$savedIp] に保存しました", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        "接続先を [$savedIp] に保存しました",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 } else {
-                                    Toast.makeText(context, "有効なIPを入力してください", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        "有効なIPを入力してください",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                             }
                         ) {
