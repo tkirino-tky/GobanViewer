@@ -5,7 +5,7 @@ object DebugConfig {
     var DEBUG_SAVE_YOLO: Boolean = false
 
     // 2) 1000x1000 矩形化画像（PNG）の保存・確認用デバッグフラグ
-    var DEBUG_SAVE_RECTIFIED: Boolean = false
+    var DEBUG_SAVE_RECTIFIED: Boolean = true
 
     // 3) 361区画分割画像の保存・確認用デバッグフラグ（次のステップで使用）
     var DEBUG_SAVE_GRID_PATCHES: Boolean = false

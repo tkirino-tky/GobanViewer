@@ -4,13 +4,6 @@ import org.opencv.core.Point
 
 object CornerUtils {
     /**
-     * 各辺の1/36（0.5マス分）外側に拡張した新しい4隅の座標を計算（既存機能：100%保持）[cite: 4]
-     */
-    fun calculateExpandedCorners(corners: List<Point>): List<Point> {
-        return calculateExpandedCornersByRatio(corners, 36.0)
-    }
-
-    /**
      * 各辺の1/24（0.75マス分）外側に拡張した新しい4隅の座標を計算（新規：1.5倍幅 60x60px用）[cite: 4]
      */
     fun calculateExpandedCorners60(corners: List<Point>): List<Point> {

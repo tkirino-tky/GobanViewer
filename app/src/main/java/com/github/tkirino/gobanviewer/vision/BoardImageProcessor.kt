@@ -46,7 +46,7 @@ object BoardImageProcessor {
         mobd.release()
 
         // --- 2. CornerUtils を用いた余白付き拡張 & BoardRectifier による 1000x1000 矩形化 (PNG) ---
-        val expandedCorners = CornerUtils.calculateExpandedCorners(rawCorners)
+        val expandedCorners = CornerUtils.calculateExpandedCorners60(rawCorners)
 
         // BoardRectifier で 1000x1000 の正方形にパースペクティブ変換（矩形化）
         val rectifiedMat = BoardRectifier.rectify(fullSrcMat, expandedCorners)

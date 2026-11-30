@@ -37,16 +37,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import com.github.tkirino.gobanreader.vision.YoloCornerDetector
 import com.github.tkirino.gobanviewer.camera.CameraManager
 import com.github.tkirino.gobanviewer.network.HttpServerManager
 import com.github.tkirino.gobanviewer.network.NetworkClient
 import com.github.tkirino.gobanviewer.ui.theme.GobanViewerTheme
 import com.github.tkirino.gobanviewer.utils.ImageUtils
 import org.opencv.core.Mat
-import org.tensorflow.lite.Interpreter
-import java.io.FileInputStream
-import java.nio.channels.FileChannel
+import org.opencv.imgcodecs.Imgcodecs
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -57,9 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cameraManager: CameraManager
     private var httpServerManager: HttpServerManager? = null
 
-    private var yoloCornerDetector: YoloCornerDetector? = null
-    private var cornerInterpreter: Interpreter? = null
-    private val pipelineManager = BoardPipelineManager()
+    private lateinit var pipelineManager: BoardPipelineManager
 
     private var detectedCornersState = mutableStateOf<List<org.opencv.core.Point>?>(null)
     private var squareSizeState = mutableStateOf(1000f)
@@ -70,6 +65,9 @@ class MainActivity : ComponentActivity() {
 
     private var latestPreviewBytes: ByteArray? = null
     private val previewLock = Any()
+
+    @Volatile
+    private var isShuttingDown: Boolean = false
 
     private val PREF_NAME = "GobanViewerPrefs"
     private val KEY_PC_IP = "saved_pc_ip"
@@ -92,7 +90,7 @@ class MainActivity : ComponentActivity() {
         }
 
         cameraExecutor = Executors.newSingleThreadExecutor()
-        initYoloDetector()
+        pipelineManager = BoardPipelineManager(this)
 
         if (ContextCompat.checkSelfPermission(
                 this,
@@ -110,13 +108,15 @@ class MainActivity : ComponentActivity() {
         httpServerManager = HttpServerManager(
             port = 8080,
             onGetPreview = {
+                if (isShuttingDown) return@HttpServerManager null
                 var bytes: ByteArray? = null
                 synchronized(previewLock) {
                     bytes = latestPreviewBytes
                 }
-                bytes
+                bytes ?: pipelineManager.getLatestPreviewJpeg()
             },
             onGetSnapshot = {
+                if (isShuttingDown) return@HttpServerManager null
                 var pngBytes: ByteArray? = null
                 synchronized(frameLock) {
                     val rectified = latestRectifiedMat
@@ -130,13 +130,8 @@ class MainActivity : ComponentActivity() {
                                     encodeMat,
                                     org.opencv.imgproc.Imgproc.COLOR_RGBA2BGRA
                                 )
-                            } else if (rectified.channels() == 3) {
-                                org.opencv.imgproc.Imgproc.cvtColor(
-                                    rectified,
-                                    encodeMat,
-                                    org.opencv.imgproc.Imgproc.COLOR_RGB2BGR
-                                )
                             } else {
+                                // latestRectifiedMat はすでに BGR 順のためチャネル入替を行わない
                                 rectified.copyTo(encodeMat)
                             }
 
@@ -149,7 +144,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                pngBytes
+                pngBytes ?: pipelineManager.getLatestRectifiedPng()
             },
             onCommandReceived = { command ->
                 Log.d("MainActivity", "PCからのコマンド受信: $command")
@@ -168,31 +163,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun initYoloDetector() {
-        try {
-            val assetFileDescriptor = assets.openFd("board_corner_model.tflite")
-            val inputStream = FileInputStream(assetFileDescriptor.fileDescriptor)
-            val fileChannel = inputStream.channel
-            val mappedByteBuffer = fileChannel.map(
-                FileChannel.MapMode.READ_ONLY,
-                assetFileDescriptor.startOffset,
-                assetFileDescriptor.declaredLength
-            )
-            cornerInterpreter = Interpreter(mappedByteBuffer)
-            cornerInterpreter?.let {
-                yoloCornerDetector = YoloCornerDetector(it)
-            }
-        } catch (e: Exception) {
-            Log.e("MainActivity", "YoloCornerDetector初期化失敗", e)
-        }
-    }
-
     private fun initCamera(viewFinder: PreviewView) {
         cameraManager = CameraManager(this, this, viewFinder, cameraExecutor)
 
         cameraManager.startCamera(
             onFrameAnalyzed = { imageProxy ->
                 try {
+                    if (isShuttingDown || isFinishing || isDestroyed) {
+                        return@startCamera
+                    }
+
                     val bitmap = ImageUtils.imageProxyToBitmap(imageProxy)
                     if (bitmap != null) {
                         try {
@@ -208,50 +188,66 @@ class MainActivity : ComponentActivity() {
                             scaledBitmap.recycle()
 
                             synchronized(previewLock) {
-                                latestPreviewBytes = jpegBytes
+                                if (!isShuttingDown) {
+                                    latestPreviewBytes = jpegBytes
+                                }
                             }
                         } catch (e: Exception) {
                             Log.e("MainActivity", "プレビュー用JPEG生成エラー", e)
                         }
 
-                        if (yoloCornerDetector != null) {
-                            val width = bitmap.width
-                            val height = bitmap.height
-                            val squareSize = minOf(width, height).toFloat()
-                            squareSizeState.value = squareSize
+                        if (isShuttingDown || isFinishing || isDestroyed) {
+                            bitmap.recycle()
+                            return@startCamera
+                        }
 
-                            val mat = org.opencv.core.Mat()
-                            org.opencv.android.Utils.bitmapToMat(bitmap, mat)
+                        val width = bitmap.width
+                        val height = bitmap.height
+                        val squareSize = minOf(width, height).toFloat()
+                        squareSizeState.value = squareSize
 
-                            val (rectifiedMat, corners) = pipelineManager.processFrameAndGetRectified(
-                                mat,
-                                yoloCornerDetector!!,
-                                this@MainActivity
-                            )
+                        pipelineManager.processBitmap(bitmap)
+
+                        val latestPng = pipelineManager.getLatestRectifiedPng()
+                        val corners = pipelineManager.getLatestCorners()
+
+                        if (latestPng != null && !isShuttingDown) {
+                            val matOfByte = org.opencv.core.MatOfByte(*latestPng)
+                            val decodedMat = Imgcodecs.imdecode(matOfByte, Imgcodecs.IMREAD_COLOR)
+                            matOfByte.release()
 
                             synchronized(frameLock) {
-                                latestRectifiedMat?.release()
-                                latestRectifiedMat = rectifiedMat
-                                latestCorners = corners
+                                if (!isShuttingDown) {
+                                    latestRectifiedMat?.release()
+                                    latestRectifiedMat = decodedMat
+                                    latestCorners = corners
+                                } else {
+                                    decodedMat.release()
+                                }
                             }
+                        }
 
-                            runOnUiThread {
+                        runOnUiThread {
+                            if (!isShuttingDown && !isFinishing && !isDestroyed) {
                                 detectedCornersState.value = corners
                             }
-
-                            mat.release()
                         }
+
                         bitmap.recycle()
                     }
                 } catch (e: Exception) {
-                    Log.e("MainActivity", "フレーム解析エラー: ${e.message}")
+                    if (!isShuttingDown) {
+                        Log.e("MainActivity", "フレーム解析エラー: ${e.message}")
+                    }
                 } finally {
                     imageProxy.close()
                 }
             },
             onError = { errorMsg ->
-                Log.e("MainActivity", errorMsg)
-                Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+                if (!isShuttingDown) {
+                    Log.e("MainActivity", errorMsg)
+                    Toast.makeText(this, errorMsg, Toast.LENGTH_SHORT).show()
+                }
             }
         )
     }
@@ -312,9 +308,12 @@ class MainActivity : ComponentActivity() {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     if (scale == 0f) return@Canvas
 
+                    // bitmap(例: 480x640)から正方形(480x480)を切り出した場合の上端Yオフセット
+                    val cropTopOffset = ((640f - squareSizeState.value) / 2f).coerceAtLeast(0f)
+
                     fun toOffset(p: org.opencv.core.Point) = Offset(
                         p.x.toFloat() * scale,
-                        p.y.toFloat() * scale
+                        (p.y.toFloat() - cropTopOffset) * scale
                     )
 
                     val corners = detectedCornersState.value
@@ -405,6 +404,7 @@ class MainActivity : ComponentActivity() {
                                         tempIpInput = ""
                                         showIpDialog = true
                                     } else {
+                                        pipelineManager.onReadyPressed()
                                         networkClient.sendReadySignal(savedIp)
                                         isStreaming = true
                                     }
@@ -412,6 +412,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onLongClick = {
                                 if (isStreaming) {
+                                    pipelineManager.onAbortOrReset()
                                     isStreaming = false
                                     Toast.makeText(
                                         context,
@@ -500,12 +501,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        isShuttingDown = true
         httpServerManager?.stop()
-        cornerInterpreter?.close()
+        pipelineManager.release()
         cameraExecutor.shutdown()
         synchronized(frameLock) {
             latestRectifiedMat?.release()
+            latestRectifiedMat = null
         }
+        super.onDestroy()
     }
 }

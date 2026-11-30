@@ -1,394 +1,403 @@
 package com.github.tkirino.gobanviewer
 
+import BorderInterferenceProbe
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Environment
 import android.os.SystemClock
 import android.util.Log
 import com.github.tkirino.gobanreader.vision.YoloCornerDetector
 import com.github.tkirino.gobanviewer.config.DebugConfig
-import com.github.tkirino.gobanviewer.utility.CornerUtils
-import com.github.tkirino.gobanviewer.vision.BoardRectifier
+import org.opencv.android.Utils
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
+import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Rect
 import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
+import org.tensorflow.lite.Interpreter
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
-class BoardPipelineManager {
-
+class BoardPipelineManager(
+    context: Context,
+    private val previewWidth: Int = 480,
+    private val previewHeight: Int = 480,
+    private val rectifiedSize: Int = 1000
+) {
     companion object {
-        private const val TAG = "BoardPipeline"
-        private var lastValidPassGrayMat: Mat? = null
-        private var lastValidSquareGrayMat: Mat? = null
-
-        // 粗いブロック（32x32セル）で比較したとき、変化ブロック割合がこの値を超えたら過大変化とみなす
-        private const val CHANGE_RATIO_THRESHOLD = 0.08
-        // ブロック差分としてカウントする1セルあたりの平均輝度差しきい値
-        private const val BLOCK_DIFF_THRESHOLD = 18.0
-        // 粗い比較用のブロック分割数（32x32セル → 1000px換算で約31px四方相当）
-        private const val COARSE_GRID_SIZE = 32
-        // 過大変化がこのフレーム数連続したら、手の干渉ではなくカメラ位置変更とみなして基準を更新する
-        private const val POSITION_CHANGE_RESET_FRAMES = 4
-
-        // 四隅より少し外側へ広げた外枠線上の遮断チェック用パラメータ
-        // 1.0 で四隅そのまま、1.12 で中心から約12%外側へ広げた枠線を見る
-        private const val OUTER_RING_SCALE = 1.12
-        private const val EDGE_SAMPLES_PER_SIDE = 64
-        private const val EDGE_POINT_DIFF_THRESHOLD = 22.0
-        private const val EDGE_BLOCKED_RATIO_THRESHOLD = 0.12
-        private const val EDGE_HALF_PATCH = 2
-
-        private var consecutiveHighChangeCount: Int = 0
-        private var consecutiveEdgeBlockCount: Int = 0
-        private const val SAMPLING_INTERVAL_MS = 500L
-        private var lastProcessedTime: Long = 0L
-
-        // YOLOの検出結果を信頼し、一時的な検出抜けでも緑枠や4隅をすぐ手放さないための保持設定
-        private const val MAX_CORNER_HOLD_FRAMES = 15
-        private const val MAX_CORNER_HOLD_MS = 5000L
-        private var lastValidCorners: List<Point>? = null
-        private var lastValidCornersTimeMs: Long = 0L
-        private var cornerHoldCount: Int = 0
-
-        private fun clearHeldCorners() {
-            lastValidCorners = null
-            lastValidCornersTimeMs = 0L
-            cornerHoldCount = 0
-        }
+        private const val TAG = "BoardPipelineManager"
+        private const val MIN_QUAD_AREA_RATIO = 0.08
+        private const val MAX_QUAD_AREA_RATIO = 0.96
+        private const val MIN_QUAD_SIDE_PX = 80.0
+        private const val MAX_CORNER_STEP_PX = 180.0
     }
 
-    private fun toGrayMat(squareMat: Mat): Mat {
-        val gray = Mat()
-        when (squareMat.channels()) {
-            4 -> Imgproc.cvtColor(squareMat, gray, Imgproc.COLOR_RGBA2GRAY)
-            3 -> Imgproc.cvtColor(squareMat, gray, Imgproc.COLOR_BGR2GRAY)
-            1 -> squareMat.copyTo(gray)
-            else -> Imgproc.cvtColor(squareMat, gray, Imgproc.COLOR_BGR2GRAY)
-        }
-        return gray
+    private val appContext = context.applicationContext
+    private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext)
+    private val cornerDetector: YoloCornerDetector? = cornerInterpreter?.let { YoloCornerDetector(it) }
+
+    private val interferenceProbe = BorderInterferenceProbe(
+        borderThickness = 30,
+        segDistSqThreshold = 6000.0,
+        minChangedSegments = 3,
+        saveInterferenceImage = true
+    )
+
+    private val sessionLock = Any()
+    private var currentSessionFolderName: String = createSessionFolderName()
+
+    private val frameLock = Any()
+    private var latestPreviewJpeg: ByteArray? = null
+    private var latestRectifiedPng: ByteArray? = null
+    private var latestRectifiedSeq: Long = 0L
+    private var latestCorners: List<Point>? = null
+    private var latestInferenceMs: Long = 0L
+    private var latestFrameTimestampMs: Long = 0L
+
+    private var lastValidCorners: List<Point>? = null
+    private var lastValidTimestampMs: Long = 0L
+    private var lastRejectedLogMs: Long = 0L
+    private var lastInterferenceLogMs: Long = 0L
+
+    private var frameCounter: Long = 0L
+    private var rejectedCounter: Long = 0L
+    private var interferenceCounter: Long = 0L
+
+    private fun createSessionFolderName(): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date())
+        return "session_$stamp"
     }
 
-    private fun patchMeanGray(gray: Mat, cx: Int, cy: Int): Double {
-        val cols = gray.cols()
-        val rows = gray.rows()
-        if (cols <= 0 || rows <= 0) return 0.0
-
-        val x0 = max(0, cx - EDGE_HALF_PATCH)
-        val x1 = min(cols - 1, cx + EDGE_HALF_PATCH)
-        val y0 = max(0, cy - EDGE_HALF_PATCH)
-        val y1 = min(rows - 1, cy + EDGE_HALF_PATCH)
-        if (x1 < x0 || y1 < y0) return 0.0
-
-        val sub = gray.submat(y0, y1 + 1, x0, x1 + 1)
-        val meanVal = Core.mean(sub).`val`[0]
-        sub.release()
-        return meanVal
-    }
-
-    private fun expandCornersOutward(corners: List<Point>, scale: Double): List<Point> {
-        if (corners.size != 4) return corners
-        var cx = 0.0
-        var cy = 0.0
-        for (p in corners) {
-            cx += p.x
-            cy += p.y
-        }
-        cx /= corners.size.toDouble()
-        cy /= corners.size.toDouble()
-
-        return corners.map { p ->
-            Point(
-                cx + (p.x - cx) * scale,
-                cy + (p.y - cy) * scale
-            )
-        }
-    }
-
-    /**
-     * 検出された4隅より少し外側の枠線（OUTER_RING_SCALE）上をサンプリングし、
-     * 石の着手による盤内変化と区別しつつ、外から入ってくる手・指の遮断を検知する。
-     *
-     * @return true: 外枠の遮断なし（または初回基準設定・位置変更リセット）、false: 外枠の遮断疑い
-     */
-    private fun passesBorderLineOcclusionCheck(squareMat: Mat, corners: List<Point>): Boolean {
-        val currGray = toGrayMat(squareMat)
-        val prevGray = lastValidSquareGrayMat
-
-        if (prevGray == null || prevGray.empty() || prevGray.size() != currGray.size()) {
-            prevGray?.release()
-            lastValidSquareGrayMat = currGray
-            consecutiveEdgeBlockCount = 0
-            return true
-        }
-
-        if (corners.size != 4) {
-            prevGray.release()
-            lastValidSquareGrayMat = currGray
-            return true
-        }
-
-        val outerCorners = expandCornersOutward(corners, OUTER_RING_SCALE)
-        var totalSamples = 0
-        var changedSamples = 0
-
-        for (side in 0 until 4) {
-            val pStart = outerCorners[side]
-            val pEnd = outerCorners[(side + 1) % 4]
-            for (step in 0..EDGE_SAMPLES_PER_SIDE) {
-                val t = step.toDouble() / EDGE_SAMPLES_PER_SIDE.toDouble()
-                val px = (pStart.x + (pEnd.x - pStart.x) * t).roundToInt()
-                val py = (pStart.y + (pEnd.y - pStart.y) * t).roundToInt()
-
-                val currVal = patchMeanGray(currGray, px, py)
-                val prevVal = patchMeanGray(prevGray, px, py)
-                totalSamples++
-                if (abs(currVal - prevVal) >= EDGE_POINT_DIFF_THRESHOLD) {
-                    changedSamples++
-                }
-            }
-        }
-
-        val edgeChangeRatio = if (totalSamples > 0) {
-            changedSamples.toDouble() / totalSamples.toDouble()
-        } else {
-            0.0
-        }
-
-        if (edgeChangeRatio > EDGE_BLOCKED_RATIO_THRESHOLD) {
-            consecutiveEdgeBlockCount++
-            if (consecutiveEdgeBlockCount >= POSITION_CHANGE_RESET_FRAMES) {
-                Log.d(
-                    TAG,
-                    "外枠の遮断/変化が${consecutiveEdgeBlockCount}フレーム連続 → カメラ位置変更とみなして基準を更新 (外枠変化率=${String.format("%.3f", edgeChangeRatio)})"
-                )
-                prevGray.release()
-                lastValidSquareGrayMat = currGray
-                consecutiveEdgeBlockCount = 0
-                return true
-            }
-
-            Log.d(
-                TAG,
-                "外枠遮断チェック不合格 (${consecutiveEdgeBlockCount}/${POSITION_CHANGE_RESET_FRAMES}): 外枠変化率=${String.format("%.3f", edgeChangeRatio)} ($changedSamples/$totalSamples)"
-            )
-            currGray.release()
-            return false
-        }
-
-        consecutiveEdgeBlockCount = 0
-        prevGray.release()
-        lastValidSquareGrayMat = currGray
-        return true
-    }
-
-    /**
-     * 1000x1000矩形化前の squareMat 段階で、直前の有効通過フレームとの粗いブロック差分を調べ、
-     * 手や異物混入などによる過大な変化（interference）を一次試験で弾く。
-     * カメラ位置調整などで過大変化が連続した場合は基準画像を更新して復帰できるようにする。
-     *
-     * @return true: 通過（干渉なし、初回基準設定、または位置変更後の基準更新）、false: 一次試験不合格（干渉疑い）
-     */
-    private fun passesCoarseInterferenceCheck(squareMat: Mat): Boolean {
-        val currGray = Mat()
-        Imgproc.cvtColor(squareMat, currGray, Imgproc.COLOR_BGR2GRAY)
-
-        val currCoarse = Mat()
-        Imgproc.resize(
-            currGray,
-            currCoarse,
-            Size(COARSE_GRID_SIZE.toDouble(), COARSE_GRID_SIZE.toDouble()),
-            0.0,
-            0.0,
-            Imgproc.INTER_AREA
-        )
-        currGray.release()
-
-        val prevCoarse = lastValidPassGrayMat
-        if (prevCoarse == null || prevCoarse.empty() || prevCoarse.size() != currCoarse.size()) {
-            prevCoarse?.release()
-            lastValidPassGrayMat = currCoarse
-            consecutiveHighChangeCount = 0
-            return true
-        }
-
-        val diffMat = Mat()
-        Core.absdiff(currCoarse, prevCoarse, diffMat)
-
-        val totalCells = COARSE_GRID_SIZE * COARSE_GRID_SIZE
-        var changedCells = 0
-        val buf = ByteArray(totalCells)
-        diffMat.get(0, 0, buf)
-        diffMat.release()
-
-        for (b in buf) {
-            val diffVal = (b.toInt() and 0xFF).toDouble()
-            if (diffVal >= BLOCK_DIFF_THRESHOLD) {
-                changedCells++
-            }
-        }
-
-        val changeRatio = changedCells.toDouble() / totalCells.toDouble()
-        if (changeRatio > CHANGE_RATIO_THRESHOLD) {
-            consecutiveHighChangeCount++
-            if (consecutiveHighChangeCount >= POSITION_CHANGE_RESET_FRAMES) {
-                Log.d(
-                    TAG,
-                    "過大変化が${consecutiveHighChangeCount}フレーム連続 → カメラ位置変更とみなして基準を更新 (変化ブロック率=${String.format("%.3f", changeRatio)})"
-                )
-                prevCoarse.release()
-                lastValidPassGrayMat = currCoarse
-                consecutiveHighChangeCount = 0
-                clearHeldCorners()
-                return true
-            }
-
-            Log.d(
-                TAG,
-                "一次試験不合格（干渉疑い ${consecutiveHighChangeCount}/${POSITION_CHANGE_RESET_FRAMES}）: 変化ブロック率=${String.format("%.3f", changeRatio)} ($changedCells/$totalCells)"
-            )
-            currCoarse.release()
-            return false
-        }
-
-        // 正常範囲の変化なので連続過大変化カウンタをリセットし、基準フレームを更新して通過
-        consecutiveHighChangeCount = 0
-        prevCoarse.release()
-        lastValidPassGrayMat = currCoarse
-        return true
-    }
-
-    private fun saveRejectedImage(mat: Mat, reasonTag: String) {
-        if (!DebugConfig.DEBUG_SAVE_REJECTED || mat.empty()) return
-        try {
-            val encodeMat = Mat()
-            when (mat.channels()) {
-                4 -> Imgproc.cvtColor(mat, encodeMat, Imgproc.COLOR_RGBA2BGR)
-                1 -> Imgproc.cvtColor(mat, encodeMat, Imgproc.COLOR_GRAY2BGR)
-                else -> mat.copyTo(encodeMat)
-            }
-            val mob = MatOfByte()
-            Imgcodecs.imencode(".jpg", encodeMat, mob)
-            val bytes = mob.toArray()
-            mob.release()
-            encodeMat.release()
-
-            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())
-            val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val dir = File(downloadDir, "GobanViewer_Rejected")
+    private fun startNewSessionFolder(): File {
+        synchronized(sessionLock) {
+            currentSessionFolderName = createSessionFolderName()
+            val dir = getSessionRejectedDirLocked()
             if (!dir.exists()) {
                 dir.mkdirs()
             }
-            val file = File(dir, "rejected_${reasonTag}_$timeStamp.jpg")
-            FileOutputStream(file).use { fos ->
-                fos.write(bytes)
-            }
-            Log.d(TAG, "不合格画像を保存しました ($reasonTag): ${file.absolutePath}")
-        } catch (e: Exception) {
-            Log.e(TAG, "不合格画像の保存に失敗しました ($reasonTag)", e)
+            Log.d(TAG, "Rejected画像セッション保存先: ${dir.absolutePath}")
+            return dir
         }
     }
 
-    /**
-     * カメラの生フレームから中央正方形を切り出し、その局所座標系でYOLO検出とCornerUtils拡張を一貫して行う
-     */
-    fun processFrameAndGetRectified(
-        fullSrcMat: Mat,
-        yoloDetector: YoloCornerDetector,
-        context: Context? = null
-    ): Pair<Mat?, List<Point>?> {
-        if (fullSrcMat.empty()) return Pair(null, null)
+    private fun getSessionRejectedDirLocked(): File {
+        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return File(File(downloadDir, "GobanViewer_Rejected"), currentSessionFolderName)
+    }
 
-        val width = fullSrcMat.cols()
-        val height = fullSrcMat.rows()
+    private fun getOrCreateSessionRejectedDir(): File {
+        synchronized(sessionLock) {
+            val dir = getSessionRejectedDirLocked()
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            return dir
+        }
+    }
 
-        // 1. すべての基準となる中央正方形の切り出し（ここを原点・基準系とする）
-        val squareSize = minOf(width, height)
-        val startX = (width - squareSize) / 2
-        val startY = (height - squareSize) / 2
-        val guideRect = Rect(startX, startY, squareSize, squareSize)
+    private fun createCornerInterpreter(ctx: Context): Interpreter? {
+        val modelAssetName = "board_corner_model.tflite"
+        return try {
+            ctx.assets.openFd(modelAssetName).use { afd ->
+                FileInputStream(afd.fileDescriptor).use { fis ->
+                    val channel = fis.channel
+                    val buffer: MappedByteBuffer = channel.map(
+                        FileChannel.MapMode.READ_ONLY,
+                        afd.startOffset,
+                        afd.declaredLength
+                    )
+                    Log.d(TAG, "コーナー検出モデル読込成功: $modelAssetName")
+                    Interpreter(buffer)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "コーナー検出用モデルの読込に失敗: $modelAssetName", e)
+            null
+        }
+    }
 
-        val squareMat = Mat(fullSrcMat, guideRect)
+    fun onReadyPressed() {
+        startNewSessionFolder()
+        interferenceProbe.onReadyPressed()
+    }
 
-        // 2. クロップされた正方形Matに対してYOLO検出を実行
-        val detectionResult = yoloDetector.detectCorners(squareMat, Rect(0, 0, squareSize, squareSize))
-        val nowMs = SystemClock.elapsedRealtime()
+    fun onAbortOrReset() {
+        interferenceProbe.onAbortOrReset()
+    }
 
-        val rawCorners: List<Point> = if (detectionResult != null && detectionResult.corners.size == 4) {
-            val freshCorners = detectionResult.corners.map { Point(it.x, it.y) }
-            lastValidCorners = freshCorners
-            lastValidCornersTimeMs = nowMs
-            cornerHoldCount = 0
-            freshCorners
-        } else {
-            val detectedCount = detectionResult?.corners?.size ?: 0
-            Log.d(
-                TAG,
-                "REJECT [YOLO_NO_QUAD]: corners=$detectedCount/4 (square=${squareSize}x${squareSize})"
+    fun processBitmap(bitmap: Bitmap) {
+        val tStart = SystemClock.elapsedRealtime()
+        frameCounter++
+        val currentSeq = frameCounter
+
+        val rgbaFull = Mat()
+        Utils.bitmapToMat(bitmap, rgbaFull)
+
+        val bgrFull = Mat()
+        when (rgbaFull.channels()) {
+            4 -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_RGBA2BGR)
+            3 -> rgbaFull.copyTo(bgrFull)
+            else -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_GRAY2BGR)
+        }
+        rgbaFull.release()
+
+        try {
+            val guideRect = Rect(0, 0, bgrFull.cols(), bgrFull.rows())
+            val detection = cornerDetector?.detectCorners(bgrFull, guideRect)
+            val rawCorners = detection?.corners
+
+            val validatedCorners = validateAndStabilizeCorners(
+                rawCorners = rawCorners,
+                srcWidth = bgrFull.cols(),
+                srcHeight = bgrFull.rows(),
+                nowMs = tStart
             )
+            if (validatedCorners == null) {
+                rejectedCounter++
+                // [修正開始] 確定枠が得られない場合は latestCorners をクリアして古い枠の残存を防ぐ
+                synchronized(frameLock) {
+                    latestCorners = null
+                }
+                // [修正終了]
+                if (DebugConfig.DEBUG_SAVE_REJECTED) {
+                    saveRejectedFrame(bgrFull, rawCorners, currentSeq)
+                }
+                if (tStart - lastRejectedLogMs >= 1000L) {
+                    lastRejectedLogMs = tStart
+                    Log.w(
+                        TAG,
+                        "不正検出のため破棄: seq=$currentSeq, rejectedTotal=$rejectedCounter, rawCorners=${rawCorners?.size ?: 0}"
+                    )
+                }
+                return
+            }
 
-            val held = lastValidCorners
-            val canHold = held != null &&
-                    held.size == 4 &&
-                    cornerHoldCount < MAX_CORNER_HOLD_FRAMES &&
-                    (nowMs - lastValidCornersTimeMs) <= MAX_CORNER_HOLD_MS
+            val rectifiedBgr = warpBoard(bgrFull, validatedCorners, rectifiedSize)
+            if (rectifiedBgr.empty()) {
+                rectifiedBgr.release()
+                return
+            }
 
-            if (canHold && held != null) {
-                cornerHoldCount++
-                Log.d(
-                    TAG,
-                    "HOLD [CORNER_FALLBACK]: 直近4隅を短時間保持 (${cornerHoldCount}/${MAX_CORNER_HOLD_FRAMES}, elapsed=${nowMs - lastValidCornersTimeMs}ms)"
-                )
-                held.map { Point(it.x, it.y) }
-            } else {
-                clearHeldCorners()
-                saveRejectedImage(squareMat, "yolo_no_corners")
-                squareMat.release()
-                return Pair(null, null)
+            val isInterference = interferenceProbe.observe(
+                rectifiedMat = rectifiedBgr,
+                corners = validatedCorners,
+                sourceSeq = currentSeq,
+                frameTimestampMs = tStart
+            )
+            if (isInterference) {
+                interferenceCounter++
+                rectifiedBgr.release()
+                if (tStart - lastInterferenceLogMs >= 1000L) {
+                    lastInterferenceLogMs = tStart
+                    Log.d(
+                        TAG,
+                        "INTERFERENCEのため送信抑止: seq=$currentSeq, interferenceTotal=$interferenceCounter"
+                    )
+                }
+                return
+            }
+
+            val pngBytes = encodePng(rectifiedBgr)
+            val jpegBytes = buildPreviewJpeg(bgrFull, validatedCorners)
+            val elapsed = SystemClock.elapsedRealtime() - tStart
+
+            rectifiedBgr.release()
+
+            synchronized(frameLock) {
+                latestRectifiedPng = pngBytes
+                latestRectifiedSeq = currentSeq
+                latestPreviewJpeg = jpegBytes
+                latestCorners = validatedCorners.map { Point(it.x, it.y) }
+                latestInferenceMs = elapsed
+                latestFrameTimestampMs = tStart
+            }
+        } finally {
+            bgrFull.release()
+        }
+    }
+
+    private fun validateAndStabilizeCorners(
+        rawCorners: List<Point>?,
+        srcWidth: Int,
+        srcHeight: Int,
+        nowMs: Long
+    ): List<Point>? {
+        if (rawCorners == null || rawCorners.size != 4) {
+            return fallbackToRecentCorners(nowMs)
+        }
+
+        val ordered = orderQuadClockwise(rawCorners) ?: return fallbackToRecentCorners(nowMs)
+
+        for (p in ordered) {
+            if (p.x.isNaN() || p.y.isNaN() || p.x.isInfinite() || p.y.isInfinite()) {
+                return fallbackToRecentCorners(nowMs)
             }
         }
 
-        // 3. 1000x1000変換前の一次試験
-        // 3a. 四隅より少し外側の枠線遮断チェック（石の着手と区別しつつ手・指の侵入を検知）
-        if (!passesBorderLineOcclusionCheck(squareMat, rawCorners)) {
-            Log.d(
-                TAG,
-                "REJECT [EDGE_OCCLUSION]: passesBorderLineOcclusionCheck=false (edgeBlockStreak=$consecutiveEdgeBlockCount/$POSITION_CHANGE_RESET_FRAMES)"
-            )
-            saveRejectedImage(squareMat, "edge_occlusion_reject")
-            squareMat.release()
-            return Pair(null, null)
+        val area = polygonArea(ordered)
+        val frameArea = max(1, srcWidth * srcHeight).toDouble()
+        val minArea = frameArea * MIN_QUAD_AREA_RATIO
+        val maxArea = frameArea * MAX_QUAD_AREA_RATIO
+        if (area < minArea || area > maxArea) {
+            return fallbackToRecentCorners(nowMs)
         }
 
-        // 3b. 粗いブロック差分による過大変化の除外
-        if (!passesCoarseInterferenceCheck(squareMat)) {
-            Log.d(
-                TAG,
-                "REJECT [DIFF_MOTION]: passesCoarseInterferenceCheck=false (highChangeStreak=$consecutiveHighChangeCount/$POSITION_CHANGE_RESET_FRAMES)"
-            )
-            saveRejectedImage(squareMat, "interference_reject")
-            squareMat.release()
-            return Pair(null, null)
+        for (i in 0 until 4) {
+            val p0 = ordered[i]
+            val p1 = ordered[(i + 1) % 4]
+            if (hypot(p1.x - p0.x, p1.y - p0.y) < MIN_QUAD_SIDE_PX) {
+                return fallbackToRecentCorners(nowMs)
+            }
         }
 
-        // 4. 同じ局所座標系（正方形基準）の中で CornerUtils による余白拡張を適用
-        val expandedCorners = CornerUtils.calculateExpandedCorners(rawCorners)
+        val prev = lastValidCorners
+        if (prev != null && prev.size == 4 && (nowMs - lastValidTimestampMs) <= 1500L) {
+            var maxStep = 0.0
+            for (i in 0 until 4) {
+                val d = hypot(ordered[i].x - prev[i].x, ordered[i].y - prev[i].y)
+                if (d > maxStep) maxStep = d
+            }
+            if (maxStep > MAX_CORNER_STEP_PX) {
+                return fallbackToRecentCorners(nowMs)
+            }
+        }
 
-        // 5. BoardRectifier で 1000x1000 の正方形にパースペクティブ変換（矩形化）
-        val rectifiedMat = BoardRectifier.rectify(squareMat, expandedCorners)
+        lastValidCorners = ordered.map { Point(it.x, it.y) }
+        lastValidTimestampMs = nowMs
+        return ordered
+    }
 
-        squareMat.release()
-        return Pair(rectifiedMat, rawCorners)
+    private fun fallbackToRecentCorners(nowMs: Long): List<Point>? {
+        val prev = lastValidCorners ?: return null
+        if ((nowMs - lastValidTimestampMs) <= 800L) {
+            return prev.map { Point(it.x, it.y) }
+        }
+        return null
+    }
+
+    private fun orderQuadClockwise(pts: List<Point>): List<Point>? {
+        if (pts.size != 4) return null
+        val cx = pts.map { it.x }.average()
+        val cy = pts.map { it.y }.average()
+        val sorted = pts.sortedBy { kotlin.math.atan2(it.y - cy, it.x - cx) }
+        var topLeftIdx = 0
+        var bestScore = Double.POSITIVE_INFINITY
+        for (i in sorted.indices) {
+            val s = sorted[i].x + sorted[i].y
+            if (s < bestScore) {
+                bestScore = s
+                topLeftIdx = i
+            }
+        }
+        val ordered = List(4) { idx -> sorted[(topLeftIdx + idx) % 4] }
+        if (polygonArea(ordered) < 1.0) return null
+        return ordered
+    }
+
+    private fun polygonArea(pts: List<Point>): Double {
+        var sum = 0.0
+        for (i in pts.indices) {
+            val p0 = pts[i]
+            val p1 = pts[(i + 1) % pts.size]
+            sum += p0.x * p1.y - p1.x * p0.y
+        }
+        return abs(sum) * 0.5
+    }
+
+    private fun warpBoard(srcBgr: Mat, corners: List<Point>, outSize: Int): Mat {
+        val srcMat = MatOfPoint2f(corners[0], corners[1], corners[2], corners[3])
+        val dstMat = MatOfPoint2f(
+            Point(0.0, 0.0),
+            Point((outSize - 1).toDouble(), 0.0),
+            Point((outSize - 1).toDouble(), (outSize - 1).toDouble()),
+            Point(0.0, (outSize - 1).toDouble())
+        )
+        val transform = Imgproc.getPerspectiveTransform(srcMat, dstMat)
+        val dst = Mat(outSize, outSize, CvType.CV_8UC3)
+        Imgproc.warpPerspective(srcBgr, dst, transform, Size(outSize.toDouble(), outSize.toDouble()))
+        srcMat.release()
+        dstMat.release()
+        transform.release()
+        return dst
+    }
+
+    private fun buildPreviewJpeg(srcBgr: Mat, corners: List<Point>): ByteArray {
+        val drawMat = Mat()
+        srcBgr.copyTo(drawMat)
+        if (drawMat.cols() != previewWidth || drawMat.rows() != previewHeight) {
+            Imgproc.resize(drawMat, drawMat, Size(previewWidth.toDouble(), previewHeight.toDouble()))
+        }
+        val sx = drawMat.cols().toDouble() / max(1, srcBgr.cols())
+        val sy = drawMat.rows().toDouble() / max(1, srcBgr.rows())
+
+        for (i in 0 until 4) {
+            val p0 = Point(corners[i].x * sx, corners[i].y * sy)
+            val p1 = Point(corners[(i + 1) % 4].x * sx, corners[(i + 1) % 4].y * sy)
+            Imgproc.line(drawMat, p0, p1, org.opencv.core.Scalar(0.0, 255.0, 0.0), 2)
+        }
+
+        val mob = MatOfByte()
+        Imgcodecs.imencode(".jpg", drawMat, mob)
+        val bytes = mob.toArray()
+        mob.release()
+        drawMat.release()
+        return bytes
+    }
+
+    private fun encodePng(mat: Mat): ByteArray {
+        val mob = MatOfByte()
+        Imgcodecs.imencode(".png", mat, mob)
+        val bytes = mob.toArray()
+        mob.release()
+        return bytes
+    }
+
+    private fun saveRejectedFrame(srcBgr: Mat, rawCorners: List<Point>?, seq: Long) {
+        try {
+            val dir = getOrCreateSessionRejectedDir()
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())
+            val outFile = File(dir, "rejected_${stamp}_seq$seq.jpg")
+            val mob = MatOfByte()
+            val params = org.opencv.core.MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 75)
+            Imgcodecs.imencode(".jpg", srcBgr, mob, params)
+            FileOutputStream(outFile).use { it.write(mob.toArray()) }
+            params.release()
+            mob.release()
+        } catch (e: Exception) {
+            Log.e(TAG, "Rejected画像保存エラー", e)
+        }
+    }
+
+    fun getLatestRectifiedPng(): ByteArray? = synchronized(frameLock) { latestRectifiedPng }
+    fun getLatestRectifiedSeq(): Long = synchronized(frameLock) { latestRectifiedSeq }
+    fun getLatestPreviewJpeg(): ByteArray? = synchronized(frameLock) { latestPreviewJpeg }
+    fun getLatestCorners(): List<Point>? = synchronized(frameLock) { latestCorners }
+    fun getLatestInferenceMs(): Long = synchronized(frameLock) { latestInferenceMs }
+    fun getLatestFrameTimestampMs(): Long = synchronized(frameLock) { latestFrameTimestampMs }
+
+    fun release() {
+        onAbortOrReset()
+        cornerInterpreter?.close()
+        synchronized(frameLock) {
+            latestRectifiedPng = null
+            latestRectifiedSeq = 0L
+            latestPreviewJpeg = null
+            latestCorners = null
+        }
+        Core.setNumThreads(1)
     }
 }
