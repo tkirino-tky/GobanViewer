@@ -54,7 +54,7 @@ class BoardPipelineManager(
         borderThickness = 30,
         segDistSqThreshold = 6000.0,
         minChangedSegments = 3,
-        saveInterferenceImage = true
+        saveInterferenceImage = DebugConfig.DEBUG_SAVE_INTERFERENCE
     )
 
     private val sessionLock = Any()
@@ -82,7 +82,10 @@ class BoardPipelineManager(
         return "session_$stamp"
     }
 
-    private fun startNewSessionFolder(): File {
+    private fun startNewSessionFolder(): File? {
+        if (!DebugConfig.DEBUG_SAVE_REJECTED) {
+            return null
+        }
         synchronized(sessionLock) {
             currentSessionFolderName = createSessionFolderName()
             val dir = getSessionRejectedDirLocked()
@@ -131,12 +134,24 @@ class BoardPipelineManager(
     }
 
     fun onReadyPressed() {
+        syncDebugSaveFlags()
         startNewSessionFolder()
         interferenceProbe.onReadyPressed()
     }
 
     fun onAbortOrReset() {
+        syncDebugSaveFlags()
         interferenceProbe.onAbortOrReset()
+    }
+
+    private fun syncDebugSaveFlags() {
+        try {
+            val field = BorderInterferenceProbe::class.java.getDeclaredField("saveInterferenceImage")
+            field.isAccessible = true
+            field.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_INTERFERENCE)
+        } catch (_: Exception) {
+            // BorderInterferenceProbe 側のプロパティ仕様が異なる場合は安全にスキップ
+        }
     }
 
     fun processBitmap(bitmap: Bitmap) {
@@ -367,6 +382,7 @@ class BoardPipelineManager(
     }
 
     private fun saveRejectedFrame(srcBgr: Mat, rawCorners: List<Point>?, seq: Long) {
+        if (!DebugConfig.DEBUG_SAVE_REJECTED) return
         try {
             val dir = getOrCreateSessionRejectedDir()
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())

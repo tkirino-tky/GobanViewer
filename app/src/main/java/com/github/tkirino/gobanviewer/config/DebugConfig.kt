@@ -5,11 +5,14 @@ object DebugConfig {
     var DEBUG_SAVE_YOLO: Boolean = false
 
     // 2) 1000x1000 矩形化画像（PNG）の保存・確認用デバッグフラグ
-    var DEBUG_SAVE_RECTIFIED: Boolean = true
+    var DEBUG_SAVE_RECTIFIED: Boolean = false
 
     // 3) 361区画分割画像の保存・確認用デバッグフラグ（次のステップで使用）
     var DEBUG_SAVE_GRID_PATCHES: Boolean = false
 
     // 4) 不合格（コーナー未検出・一次試験干渉疑い）画像の保存デバッグフラグ（Downloadフォルダへ保存）
     var DEBUG_SAVE_REJECTED: Boolean = false
+
+    // 5) 盤面外周・遮蔽（interference）検知画像の保存デバッグフラグ
+    var DEBUG_SAVE_INTERFERENCE: Boolean = false
 }
