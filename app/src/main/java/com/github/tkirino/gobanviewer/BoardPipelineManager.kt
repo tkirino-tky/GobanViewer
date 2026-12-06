@@ -31,6 +31,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 class BoardPipelineManager(
     context: Context,
@@ -44,17 +45,27 @@ class BoardPipelineManager(
         private const val MAX_QUAD_AREA_RATIO = 0.96
         private const val MIN_QUAD_SIDE_PX = 80.0
         private const val MAX_CORNER_STEP_PX = 180.0
+        private const val GRID_SPAN_UNITS = 19.5
+        private const val WOOD_BAND_UNITS = 0.5
     }
 
     private val appContext = context.applicationContext
     private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext)
     private val cornerDetector: YoloCornerDetector? = cornerInterpreter?.let { YoloCornerDetector(it) }
 
+    // 罫線外枠から約25.6px（rectifiedSize=1000で1000/19.5*0.5）の木部帯を対象とする
+    private val woodBandThicknessPx: Int = max(
+        4,
+        ((rectifiedSize.toDouble() / GRID_SPAN_UNITS) * WOOD_BAND_UNITS).roundToInt()
+    )
+
     private val interferenceProbe = BorderInterferenceProbe(
-        borderThickness = 30,
-        segDistSqThreshold = 6000.0,
+        borderThickness = woodBandThicknessPx,
+        segDistSqThreshold = 3500.0,
         minChangedSegments = 3,
-        saveInterferenceImage = DebugConfig.DEBUG_SAVE_INTERFERENCE
+        singleChangeConfirmFrames = 2,
+        saveInterferenceImage = DebugConfig.DEBUG_SAVE_INTERFERENCE,
+        saveBottomSpacetime = true
     )
 
     private val sessionLock = Any()
@@ -183,11 +194,9 @@ class BoardPipelineManager(
             )
             if (validatedCorners == null) {
                 rejectedCounter++
-                // [修正開始] 確定枠が得られない場合は latestCorners をクリアして古い枠の残存を防ぐ
                 synchronized(frameLock) {
                     latestCorners = null
                 }
-                // [修正終了]
                 if (DebugConfig.DEBUG_SAVE_REJECTED) {
                     saveRejectedFrame(bgrFull, rawCorners, currentSeq)
                 }

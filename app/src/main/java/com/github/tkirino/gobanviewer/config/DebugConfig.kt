@@ -15,4 +15,7 @@ object DebugConfig {
 
     // 5) 盤面外周・遮蔽（interference）検知画像の保存デバッグフラグ
     var DEBUG_SAVE_INTERFERENCE: Boolean = false
+
+    // 6) 下端木部帯の時空図画像（bottom_spacetime.png）の保存デバッグフラグ
+    var DEBUG_SAVE_BOTTOM_SPACETIME: Boolean = true
 }

@@ -1,9 +1,13 @@
 import android.os.Environment
 import android.os.SystemClock
 import android.util.Log
+import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.Point
+import org.opencv.core.Scalar
+import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
 import java.io.File
@@ -15,20 +19,25 @@ import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class BorderInterferenceProbe(
-    private val borderThickness: Int = 30,
+    private val borderThickness: Int = 26,
     private val segmentsPerSide: Int = 10,
     private val skipFramesAfterReady: Int = 2,
     private val warmupFrames: Int = 3,
     private val moveThresholdPx: Double = 8.0,
-    private val segDistSqThreshold: Double = 3000.0,
-    private val minChangedSegments: Int = 2,
+    private val segDistSqThreshold: Double = 3500.0,
+    private val minChangedSegments: Int = 3,
     private val singleChangeConfirmFrames: Int = 2,
-    private val saveInterferenceImage: Boolean = true
+    private val saveInterferenceImage: Boolean = true,
+    private val saveBottomSpacetime: Boolean = true
 ) {
     companion object {
         private const val TAG = "BorderInterferenceProbe"
+        private const val GRID_SPAN_UNITS = 19.5
+        private const val WOOD_BAND_UNITS = 0.5
+        private const val OUTER_MARGIN_UNITS = 0.75
     }
 
     private val lock = Any()
@@ -54,12 +63,31 @@ class BorderInterferenceProbe(
     private var csvFile: File? = null
     private var headerWritten: Boolean = false
 
+    // 下端帯（生 / 初期基準との差 / 直前との差）の時空図蓄積用
+    private var refBottomBand: Mat? = null
+    private var prevBottomBand: Mat? = null
+    private val spacetimeRowMats = mutableListOf<Mat>()
+    private var spacetimeSavedForSession: Boolean = false
+
     private fun createSessionFolderName(): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date())
         return "session_$stamp"
     }
 
+    private fun clearSpacetimeBuffersLocked() {
+        refBottomBand?.release()
+        refBottomBand = null
+        prevBottomBand?.release()
+        prevBottomBand = null
+        for (m in spacetimeRowMats) {
+            m.release()
+        }
+        spacetimeRowMats.clear()
+        spacetimeSavedForSession = false
+    }
+
     private fun startNewSessionLocked() {
+        clearSpacetimeBuffersLocked()
         currentSessionFolderName = createSessionFolderName()
         logDir = null
         csvFile = null
@@ -83,13 +111,14 @@ class BorderInterferenceProbe(
             startNewSessionLocked()
             Log.d(
                 TAG,
-                "READY基準リセット: borderThickness=$borderThickness, skip=$skipFramesAfterReady, warmup=$warmupFrames, segThrSq=$segDistSqThreshold, minSegs=$minChangedSegments, singleStreak=$singleChangeConfirmFrames, saveImg=$saveInterferenceImage, log=${csvFile?.absolutePath}"
+                "READY基準リセット(木部帯): borderThickness=$borderThickness, skip=$skipFramesAfterReady, warmup=$warmupFrames, segThrSq=$segDistSqThreshold, minSegs=$minChangedSegments, singleStreak=$singleChangeConfirmFrames, saveImg=$saveInterferenceImage, spacetime=$saveBottomSpacetime, log=${csvFile?.absolutePath}"
             )
         }
     }
 
     fun onAbortOrReset() {
         synchronized(lock) {
+            flushBottomSpacetimeLocked()
             armed = false
             framesSinceReady = 0
             lastObservedSourceSeq = -1L
@@ -127,6 +156,116 @@ class BorderInterferenceProbe(
         } catch (e: Exception) {
             Log.e(TAG, "ログディレクトリ・CSV初期化エラー", e)
         }
+    }
+
+    private fun extractBottomWoodBand(rectifiedMat: Mat): Mat? {
+        val h = rectifiedMat.rows()
+        val w = rectifiedMat.cols()
+        if (rectifiedMat.empty() || h <= 0 || w <= 0 || rectifiedMat.channels() < 3) return null
+
+        val (xBandStart, xBandEnd) = computeWoodBandRange(w)
+        val (yBandStart, yBandEnd) = computeWoodBandRange(h)
+
+        val x0 = max(0, min(w - 1, xBandEnd))
+        val x1 = max(x0 + 1, min(w, w - xBandEnd))
+        val y1 = max(1, min(h, h - yBandStart))
+        val y0 = max(0, min(y1 - 1, h - yBandEnd))
+        if (x1 <= x0 || y1 <= y0) return null
+
+        val bgrMat = Mat()
+        when (rectifiedMat.channels()) {
+            4 -> Imgproc.cvtColor(rectifiedMat, bgrMat, Imgproc.COLOR_RGBA2BGR)
+            1 -> Imgproc.cvtColor(rectifiedMat, bgrMat, Imgproc.COLOR_GRAY2BGR)
+            else -> rectifiedMat.copyTo(bgrMat)
+        }
+        val band = bgrMat.submat(y0, y1, x0, x1).clone()
+        bgrMat.release()
+        return band
+    }
+
+    private fun makeSignedDiffMat(currBgr: Mat, baseBgr: Mat, gain: Double): Mat {
+        val curr16 = Mat()
+        val base16 = Mat()
+        currBgr.convertTo(curr16, CvType.CV_16SC3)
+        baseBgr.convertTo(base16, CvType.CV_16SC3)
+
+        val diff16 = Mat()
+        Core.subtract(curr16, base16, diff16)
+        Core.convertScaleAbs(diff16, diff16, gain, 128.0)
+
+        curr16.release()
+        base16.release()
+        return diff16
+    }
+
+    private fun recordBottomSpacetimeRowLocked(rectifiedMat: Mat, seq: Long) {
+        if (!saveBottomSpacetime || spacetimeSavedForSession) return
+        val band = extractBottomWoodBand(rectifiedMat) ?: return
+
+        if (refBottomBand == null) {
+            refBottomBand = band.clone()
+        }
+        if (prevBottomBand == null) {
+            prevBottomBand = band.clone()
+        }
+
+        val diffRef = makeSignedDiffMat(band, refBottomBand!!, 2.0)
+        val diffPrev = makeSignedDiffMat(band, prevBottomBand!!, 3.0)
+
+        val sepWidth = 6
+        val sep = Mat(band.rows(), sepWidth, CvType.CV_8UC3, Scalar(210.0, 210.0, 210.0))
+
+        val row = Mat()
+        Core.hconcat(listOf(band, sep, diffRef, sep, diffPrev), row)
+
+        // 左端に連番を焼き込み、元フレームと照合しやすくする
+        Imgproc.putText(
+            row,
+            seq.toString(),
+            Point(2.0, max(10.0, band.rows() - 4.0)),
+            Imgproc.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            Scalar(0.0, 255.0, 255.0),
+            1,
+            Imgproc.LINE_AA
+        )
+
+        spacetimeRowMats.add(row)
+
+        prevBottomBand?.release()
+        prevBottomBand = band.clone()
+
+        band.release()
+        sep.release()
+        diffRef.release()
+        diffPrev.release()
+    }
+
+    private fun flushBottomSpacetimeLocked() {
+        if (!saveBottomSpacetime || spacetimeSavedForSession || spacetimeRowMats.isEmpty()) {
+            clearSpacetimeBuffersLocked()
+            return
+        }
+        ensureLogDirLocked()
+        val dir = logDir
+        if (dir != null) {
+            val outMat = Mat()
+            try {
+                Core.vconcat(spacetimeRowMats, outMat)
+                val outFile = File(dir, "bottom_spacetime.png")
+                Imgcodecs.imwrite(outFile.absolutePath, outMat)
+                spacetimeSavedForSession = true
+                Log.d(
+                    TAG,
+                    "下端時空図を保存しました: ${outFile.absolutePath} (${outMat.cols()}x${outMat.rows()}, rows=${spacetimeRowMats.size})"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "下端時空図の保存エラー", e)
+            } finally {
+                outMat.release()
+            }
+        }
+        clearSpacetimeBuffersLocked()
     }
 
     private fun saveInterferenceMatLocked(mat: Mat, seq: Long, frameMs: Long) {
@@ -220,6 +359,21 @@ class BorderInterferenceProbe(
         }
     }
 
+    private fun computeWoodBandRange(size: Int): Pair<Int, Int> {
+        val gridStep = size.toDouble() / GRID_SPAN_UNITS
+        val outerMarginPx = (gridStep * OUTER_MARGIN_UNITS).roundToInt()
+        val bandWidthPx = max(
+            4,
+            min(
+                borderThickness,
+                (gridStep * WOOD_BAND_UNITS).roundToInt()
+            )
+        )
+        val startOffset = max(0, outerMarginPx - bandWidthPx)
+        val endOffset = min(size / 3, max(startOffset + 4, outerMarginPx))
+        return Pair(startOffset, endOffset)
+    }
+
     fun extractBorderMedianVector(rectifiedMat: Mat): DoubleArray {
         val h = rectifiedMat.rows()
         val w = rectifiedMat.cols()
@@ -228,24 +382,25 @@ class BorderInterferenceProbe(
             return DoubleArray(0)
         }
 
-        val t = max(1, min(borderThickness, min(h, w) / 4))
+        val (xBandStart, xBandEnd) = computeWoodBandRange(w)
+        val (yBandStart, yBandEnd) = computeWoodBandRange(h)
         val n = max(1, segmentsPerSide)
 
         val strips = listOf(
-            intArrayOf(0, 0, w, t),
-            intArrayOf(0, h - t, w, h),
-            intArrayOf(0, t, t, h - t),
-            intArrayOf(w - t, t, w, h - t)
+            intArrayOf(xBandEnd, yBandStart, max(xBandEnd + 1, w - xBandEnd), yBandEnd),
+            intArrayOf(xBandEnd, max(yBandEnd + 1, h - yBandEnd), max(xBandEnd + 1, w - xBandEnd), h - yBandStart),
+            intArrayOf(xBandStart, yBandEnd, xBandEnd, max(yBandEnd + 1, h - yBandEnd)),
+            intArrayOf(max(xBandEnd + 1, w - xBandEnd), yBandEnd, w - xBandStart, max(yBandEnd + 1, h - yBandEnd))
         )
 
         val buf = ByteArray(ch)
         val outList = ArrayList<Double>(strips.size * n * 3)
 
         for (s in strips) {
-            val sx0 = max(0, s[0])
-            val sy0 = max(0, s[1])
-            val sx1 = min(w, s[2])
-            val sy1 = min(h, s[3])
+            val sx0 = max(0, min(w, s[0]))
+            val sy0 = max(0, min(h, s[1]))
+            val sx1 = max(sx0, min(w, s[2]))
+            val sy1 = max(sy0, min(h, s[3]))
             val sw = sx1 - sx0
             val sh = sy1 - sy0
             if (sw <= 0 || sh <= 0) continue
@@ -303,74 +458,6 @@ class BorderInterferenceProbe(
     }
 
     /**
-     * 境界部（1線周辺・外周帯のすぐ内側）に石が置かれた可能性があるか簡易チェックする。
-     * 該当する場合は true を返し、参照値（refVec）の更新対象から外す。
-     */
-    private fun hasBoundaryStoneCandidate(rectifiedMat: Mat, changedSegIdx: Int): Boolean {
-        if (changedSegIdx < 0 || rectifiedMat.empty()) return false
-        val h = rectifiedMat.rows()
-        val w = rectifiedMat.cols()
-        val ch = rectifiedMat.channels()
-        if (h < 100 || w < 100 || ch < 3) return false
-
-        val innerStart = max(1, borderThickness)
-        val innerEnd = min(min(h, w) / 2, innerStart + 24)
-        if (innerEnd <= innerStart) return false
-
-        val sideIdx = changedSegIdx / max(1, segmentsPerSide)
-        val buf = ByteArray(ch)
-        var lumSum = 0.0
-        var count = 0
-
-        val step = 2
-        when (sideIdx) {
-            0 -> {
-                for (y in innerStart until innerEnd step step) {
-                    for (x in 0 until w step step) {
-                        rectifiedMat.get(y, x, buf)
-                        lumSum += 0.299 * (buf[2].toInt() and 0xFF) + 0.587 * (buf[1].toInt() and 0xFF) + 0.114 * (buf[0].toInt() and 0xFF)
-                        count++
-                    }
-                }
-            }
-            1 -> {
-                val yFrom = max(0, h - innerEnd)
-                val yTo = max(yFrom + 1, h - innerStart)
-                for (y in yFrom until yTo step step) {
-                    for (x in 0 until w step step) {
-                        rectifiedMat.get(y, x, buf)
-                        lumSum += 0.299 * (buf[2].toInt() and 0xFF) + 0.587 * (buf[1].toInt() and 0xFF) + 0.114 * (buf[0].toInt() and 0xFF)
-                        count++
-                    }
-                }
-            }
-            2 -> {
-                for (y in 0 until h step step) {
-                    for (x in innerStart until innerEnd step step) {
-                        rectifiedMat.get(y, x, buf)
-                        lumSum += 0.299 * (buf[2].toInt() and 0xFF) + 0.587 * (buf[1].toInt() and 0xFF) + 0.114 * (buf[0].toInt() and 0xFF)
-                        count++
-                    }
-                }
-            }
-            else -> {
-                val xFrom = max(0, w - innerEnd)
-                val xTo = max(xFrom + 1, w - innerStart)
-                for (y in 0 until h step step) {
-                    for (x in xFrom until xTo step step) {
-                        rectifiedMat.get(y, x, buf)
-                        lumSum += 0.299 * (buf[2].toInt() and 0xFF) + 0.587 * (buf[1].toInt() and 0xFF) + 0.114 * (buf[0].toInt() and 0xFF)
-                        count++
-                    }
-                }
-            }
-        }
-        if (count == 0) return false
-        val meanLum = lumSum / count
-        return meanLum < 65.0 || meanLum > 220.0
-    }
-
-    /**
      * @return true のとき INTERFERENCE と判定された
      */
     fun observe(
@@ -408,6 +495,8 @@ class BorderInterferenceProbe(
 
             val vec = extractBorderMedianVector(rectifiedMat)
             if (vec.isEmpty()) return false
+
+            recordBottomSpacetimeRowLocked(rectifiedMat, currentSeq)
 
             framesSinceReady++
             if (framesSinceReady <= skipFramesAfterReady) {
@@ -507,7 +596,7 @@ class BorderInterferenceProbe(
                 }
             }
 
-            val isInterference = changedSegments >= minChangedSegments
+            val isInterference = changedSegments >= max(1, minChangedSegments)
             val status = if (isInterference) "INTERFERENCE" else "OK"
 
             if (isInterference) {
@@ -534,7 +623,7 @@ class BorderInterferenceProbe(
                     singleSegStreak = 0
                     refVec = vec.copyOf()
                     refUpdated = true
-                } else if (changedSegments == 1 && !hasBoundaryStoneCandidate(rectifiedMat, lastChangedSegIdx)) {
+                } else {
                     if (lastChangedSegIdx == lastSingleSegIndex) {
                         singleSegStreak++
                     } else {
@@ -543,11 +632,10 @@ class BorderInterferenceProbe(
                     }
                     if (singleSegStreak >= max(1, singleChangeConfirmFrames)) {
                         refVec = vec.copyOf()
+                        lastSingleSegIndex = -1
+                        singleSegStreak = 0
                         refUpdated = true
                     }
-                } else {
-                    lastSingleSegIndex = -1
-                    singleSegStreak = 0
                 }
 
                 if (refUpdated) {
