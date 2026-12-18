@@ -47,11 +47,19 @@ class BoardPipelineManager(
         private const val MAX_CORNER_STEP_PX = 180.0
         private const val GRID_SPAN_UNITS = 19.5
         private const val WOOD_BAND_UNITS = 0.5
+        private const val CNN_THRESHOLD = 0.3f
+        private const val SAVE_SENT_IMAGES = true
+        private const val SAVE_BLOCKED_IMAGES = true
     }
 
     private val appContext = context.applicationContext
     private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext)
     private val cornerDetector: YoloCornerDetector? = cornerInterpreter?.let { YoloCornerDetector(it) }
+    private val interferenceCnnDetector = InterferenceCnnDetector(
+        context = appContext,
+        assetName = "detect_interference_float32.tflite",
+        threshold = CNN_THRESHOLD
+    )
 
     // 罫線外枠から約25.6px（rectifiedSize=1000で1000/19.5*0.5）の木部帯を対象とする
     private val woodBandThicknessPx: Int = max(
@@ -87,6 +95,7 @@ class BoardPipelineManager(
     private var frameCounter: Long = 0L
     private var rejectedCounter: Long = 0L
     private var interferenceCounter: Long = 0L
+    private var sentCounter: Long = 0L
 
     private fun createSessionFolderName(): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.JAPAN).format(Date())
@@ -94,17 +103,30 @@ class BoardPipelineManager(
     }
 
     private fun startNewSessionFolder(): File? {
-        if (!DebugConfig.DEBUG_SAVE_REJECTED) {
-            return null
-        }
         synchronized(sessionLock) {
             currentSessionFolderName = createSessionFolderName()
-            val dir = getSessionRejectedDirLocked()
-            if (!dir.exists()) {
-                dir.mkdirs()
+            if (DebugConfig.DEBUG_SAVE_REJECTED) {
+                val dir = getSessionRejectedDirLocked()
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                Log.d(TAG, "Rejected画像セッション保存先: ${dir.absolutePath}")
             }
-            Log.d(TAG, "Rejected画像セッション保存先: ${dir.absolutePath}")
-            return dir
+            if (SAVE_SENT_IMAGES) {
+                val sentDir = getSessionSentDirLocked()
+                if (!sentDir.exists()) {
+                    sentDir.mkdirs()
+                }
+                Log.d(TAG, "合格(送信候補)画像セッション保存先: ${sentDir.absolutePath}")
+            }
+            if (SAVE_BLOCKED_IMAGES) {
+                val blockedDir = getSessionBlockedDirLocked()
+                if (!blockedDir.exists()) {
+                    blockedDir.mkdirs()
+                }
+                Log.d(TAG, "不合格(ブロック)画像セッション保存先: ${blockedDir.absolutePath}")
+            }
+            return if (DebugConfig.DEBUG_SAVE_REJECTED) getSessionRejectedDirLocked() else null
         }
     }
 
@@ -113,9 +135,39 @@ class BoardPipelineManager(
         return File(File(downloadDir, "GobanViewer_Rejected"), currentSessionFolderName)
     }
 
+    private fun getSessionSentDirLocked(): File {
+        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return File(File(downloadDir, "GobanViewer_Sent"), currentSessionFolderName)
+    }
+
+    private fun getSessionBlockedDirLocked(): File {
+        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        return File(File(downloadDir, "GobanViewer_Blocked"), currentSessionFolderName)
+    }
+
     private fun getOrCreateSessionRejectedDir(): File {
         synchronized(sessionLock) {
             val dir = getSessionRejectedDirLocked()
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            return dir
+        }
+    }
+
+    private fun getOrCreateSessionSentDir(): File {
+        synchronized(sessionLock) {
+            val dir = getSessionSentDirLocked()
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            return dir
+        }
+    }
+
+    private fun getOrCreateSessionBlockedDir(): File {
+        synchronized(sessionLock) {
+            val dir = getSessionBlockedDirLocked()
             if (!dir.exists()) {
                 dir.mkdirs()
             }
@@ -216,20 +268,32 @@ class BoardPipelineManager(
                 return
             }
 
-            val isInterference = interferenceProbe.observe(
+            // 比較観測用に probe は回すが、送信ゲートは CNN 単体とする
+            val isProbeInterference = interferenceProbe.observe(
                 rectifiedMat = rectifiedBgr,
                 corners = validatedCorners,
                 sourceSeq = currentSeq,
                 frameTimestampMs = tStart
             )
-            if (isInterference) {
+            val cnnResult = interferenceCnnDetector.evaluateRectifiedBgr(rectifiedBgr)
+
+            if (cnnResult.blocked) {
                 interferenceCounter++
+                if (SAVE_BLOCKED_IMAGES) {
+                    saveBlockedJpg(
+                        srcBgr = rectifiedBgr,
+                        seq = currentSeq,
+                        leftProb = cnnResult.leftProb,
+                        rightProb = cnnResult.rightProb,
+                        reason = cnnResult.reason
+                    )
+                }
                 rectifiedBgr.release()
                 if (tStart - lastInterferenceLogMs >= 1000L) {
                     lastInterferenceLogMs = tStart
                     Log.d(
                         TAG,
-                        "INTERFERENCEのため送信抑止: seq=$currentSeq, interferenceTotal=$interferenceCounter"
+                        "INTERFERENCE抑止(CNN): seq=$currentSeq, total=$interferenceCounter, probeShadow=$isProbeInterference, L=${"%.3f".format(cnnResult.leftProb)}, R=${"%.3f".format(cnnResult.rightProb)}, reason=${cnnResult.reason}"
                     )
                 }
                 return
@@ -238,6 +302,15 @@ class BoardPipelineManager(
             val pngBytes = encodePng(rectifiedBgr)
             val jpegBytes = buildPreviewJpeg(bgrFull, validatedCorners)
             val elapsed = SystemClock.elapsedRealtime() - tStart
+
+            sentCounter++
+            if (SAVE_SENT_IMAGES) {
+                saveSentPng(pngBytes, currentSeq, cnnResult.maxProb)
+            }
+            Log.d(
+                TAG,
+                "SENT候補更新: seq=$currentSeq, sentTotal=$sentCounter, probeShadow=$isProbeInterference, cnnMax=${"%.3f".format(cnnResult.maxProb)} (L=${"%.3f".format(cnnResult.leftProb)}, R=${"%.3f".format(cnnResult.rightProb)}), elapsed=${elapsed}ms"
+            )
 
             rectifiedBgr.release()
 
@@ -251,6 +324,42 @@ class BoardPipelineManager(
             }
         } finally {
             bgrFull.release()
+        }
+    }
+
+    private fun saveSentPng(pngBytes: ByteArray, seq: Long, maxProb: Float) {
+        try {
+            val dir = getOrCreateSessionSentDir()
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())
+            val probTag = "%.3f".format(Locale.US, maxProb)
+            val outFile = File(dir, "sent_${stamp}_seq${seq}_p${probTag}.png")
+            FileOutputStream(outFile).use { it.write(pngBytes) }
+        } catch (e: Exception) {
+            Log.e(TAG, "合格画像保存エラー", e)
+        }
+    }
+
+    private fun saveBlockedJpg(
+        srcBgr: Mat,
+        seq: Long,
+        leftProb: Float,
+        rightProb: Float,
+        reason: String
+    ) {
+        try {
+            val dir = getOrCreateSessionBlockedDir()
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())
+            val lTag = "%.3f".format(Locale.US, leftProb)
+            val rTag = "%.3f".format(Locale.US, rightProb)
+            val outFile = File(dir, "blocked_${stamp}_seq${seq}_L${lTag}_R${rTag}_${reason}.jpg")
+            val mob = MatOfByte()
+            val params = org.opencv.core.MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 80)
+            Imgcodecs.imencode(".jpg", srcBgr, mob, params)
+            FileOutputStream(outFile).use { it.write(mob.toArray()) }
+            params.release()
+            mob.release()
+        } catch (e: Exception) {
+            Log.e(TAG, "不合格画像保存エラー", e)
         }
     }
 
@@ -416,6 +525,7 @@ class BoardPipelineManager(
 
     fun release() {
         onAbortOrReset()
+        interferenceCnnDetector.close()
         cornerInterpreter?.close()
         synchronized(frameLock) {
             latestRectifiedPng = null
