@@ -48,8 +48,8 @@ class BoardPipelineManager(
         private const val GRID_SPAN_UNITS = 19.5
         private const val WOOD_BAND_UNITS = 0.5
         private const val CNN_THRESHOLD = 0.3f
-        private const val SAVE_SENT_IMAGES = true
-        private const val SAVE_BLOCKED_IMAGES = true
+        private const val SAVE_SENT_IMAGES = false
+        private const val SAVE_BLOCKED_IMAGES = false
     }
 
     private val appContext = context.applicationContext
@@ -285,6 +285,8 @@ class BoardPipelineManager(
                         seq = currentSeq,
                         leftProb = cnnResult.leftProb,
                         rightProb = cnnResult.rightProb,
+                        maxProb = cnnResult.maxProb,
+                        hitEdge = cnnResult.hitEdge,
                         reason = cnnResult.reason
                     )
                 }
@@ -293,7 +295,7 @@ class BoardPipelineManager(
                     lastInterferenceLogMs = tStart
                     Log.d(
                         TAG,
-                        "INTERFERENCE抑止(CNN): seq=$currentSeq, total=$interferenceCounter, probeShadow=$isProbeInterference, L=${"%.3f".format(cnnResult.leftProb)}, R=${"%.3f".format(cnnResult.rightProb)}, reason=${cnnResult.reason}"
+                        "INTERFERENCE抑止(CNN): seq=$currentSeq, total=$interferenceCounter, probeShadow=$isProbeInterference, edge=${cnnResult.hitEdge}, max=${"%.3f".format(cnnResult.maxProb)} (BOT_L=${"%.3f".format(cnnResult.leftProb)}, BOT_R=${"%.3f".format(cnnResult.rightProb)}), reason=${cnnResult.reason}"
                     )
                 }
                 return
@@ -344,6 +346,8 @@ class BoardPipelineManager(
         seq: Long,
         leftProb: Float,
         rightProb: Float,
+        maxProb: Float,
+        hitEdge: String,
         reason: String
     ) {
         try {
@@ -351,7 +355,8 @@ class BoardPipelineManager(
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.JAPAN).format(Date())
             val lTag = "%.3f".format(Locale.US, leftProb)
             val rTag = "%.3f".format(Locale.US, rightProb)
-            val outFile = File(dir, "blocked_${stamp}_seq${seq}_L${lTag}_R${rTag}_${reason}.jpg")
+            val mTag = "%.3f".format(Locale.US, maxProb)
+            val outFile = File(dir, "blocked_${stamp}_seq${seq}_${hitEdge}_M${mTag}_L${lTag}_R${rTag}_${reason}.jpg")
             val mob = MatOfByte()
             val params = org.opencv.core.MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 80)
             Imgcodecs.imencode(".jpg", srcBgr, mob, params)
