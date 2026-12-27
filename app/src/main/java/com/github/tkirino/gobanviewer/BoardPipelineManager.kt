@@ -28,6 +28,9 @@ import java.nio.channels.FileChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -45,6 +48,8 @@ class BoardPipelineManager(
         private const val MAX_QUAD_AREA_RATIO = 0.96
         private const val MIN_QUAD_SIDE_PX = 80.0
         private const val MAX_CORNER_STEP_PX = 180.0
+        private const val CORNER_STALE_MS = 5000L
+        private const val YOLO_SAMPLE_INTERVAL_MS = 250L
         private const val GRID_SPAN_UNITS = 19.5
         private const val WOOD_BAND_UNITS = 0.5
         private const val CNN_THRESHOLD = 0.3f
@@ -52,16 +57,21 @@ class BoardPipelineManager(
         private const val SAVE_BLOCKED_IMAGES = false
     }
 
+    private data class FrameTask(
+        val seq: Long,
+        val bitmap: Bitmap
+    )
+
     private val appContext = context.applicationContext
-    private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext)
+    private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext, "board_corner_model.tflite")
     private val cornerDetector: YoloCornerDetector? = cornerInterpreter?.let { YoloCornerDetector(it) }
+
     private val interferenceCnnDetector = InterferenceCnnDetector(
         context = appContext,
         assetName = "detect_interference_float32.tflite",
         threshold = CNN_THRESHOLD
     )
 
-    // 罫線外枠から約25.6px（rectifiedSize=1000で1000/19.5*0.5）の木部帯を対象とする
     private val woodBandThicknessPx: Int = max(
         4,
         ((rectifiedSize.toDouble() / GRID_SPAN_UNITS) * WOOD_BAND_UNITS).roundToInt()
@@ -75,6 +85,28 @@ class BoardPipelineManager(
         saveInterferenceImage = DebugConfig.DEBUG_SAVE_INTERFERENCE,
         saveBottomSpacetime = true
     )
+
+    private val bulletinBoard = CornerBulletinBoard()
+    private val isReleased = AtomicBoolean(false)
+    private val submittedSeq = AtomicLong(0L)
+
+    // YOLO：本流から一定間隔で渡されたクローンを廃物利用して掲示板へ書くだけ
+    private val yoloExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "YoloCornerWorker").apply { isDaemon = true }
+    }
+    private val yoloLock = Any()
+    private var pendingYoloTask: FrameTask? = null
+    private var yoloScheduled: Boolean = false
+    private var lastYoloSampleMs: Long = 0L
+    private var lastYoloPostLogMs: Long = 0L
+
+    // 本流：掲示板の最新座標を読んで処理（無ければアイドリング）
+    private val pipelineExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BoardPipelineWorker").apply { isDaemon = true }
+    }
+    private val pipelineLock = Any()
+    private var pendingPipelineTask: FrameTask? = null
+    private var pipelineScheduled: Boolean = false
 
     private val sessionLock = Any()
     private var currentSessionFolderName: String = createSessionFolderName()
@@ -92,7 +124,6 @@ class BoardPipelineManager(
     private var lastRejectedLogMs: Long = 0L
     private var lastInterferenceLogMs: Long = 0L
 
-    private var frameCounter: Long = 0L
     private var rejectedCounter: Long = 0L
     private var interferenceCounter: Long = 0L
     private var sentCounter: Long = 0L
@@ -107,76 +138,48 @@ class BoardPipelineManager(
             currentSessionFolderName = createSessionFolderName()
             if (DebugConfig.DEBUG_SAVE_REJECTED) {
                 val dir = getSessionRejectedDirLocked()
-                if (!dir.exists()) {
-                    dir.mkdirs()
-                }
+                if (!dir.exists()) dir.mkdirs()
                 Log.d(TAG, "Rejected画像セッション保存先: ${dir.absolutePath}")
             }
             if (SAVE_SENT_IMAGES) {
                 val sentDir = getSessionSentDirLocked()
-                if (!sentDir.exists()) {
-                    sentDir.mkdirs()
-                }
+                if (!sentDir.exists()) sentDir.mkdirs()
                 Log.d(TAG, "合格(送信候補)画像セッション保存先: ${sentDir.absolutePath}")
             }
             if (SAVE_BLOCKED_IMAGES) {
                 val blockedDir = getSessionBlockedDirLocked()
-                if (!blockedDir.exists()) {
-                    blockedDir.mkdirs()
-                }
+                if (!blockedDir.exists()) blockedDir.mkdirs()
                 Log.d(TAG, "不合格(ブロック)画像セッション保存先: ${blockedDir.absolutePath}")
             }
             return if (DebugConfig.DEBUG_SAVE_REJECTED) getSessionRejectedDirLocked() else null
         }
     }
 
-    private fun getSessionRejectedDirLocked(): File {
-        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        return File(File(downloadDir, "GobanViewer_Rejected"), currentSessionFolderName)
+    private fun getSessionRejectedDirLocked(): File =
+        File(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "GobanViewer_Rejected"), currentSessionFolderName)
+
+    private fun getSessionSentDirLocked(): File =
+        File(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "GobanViewer_Sent"), currentSessionFolderName)
+
+    private fun getSessionBlockedDirLocked(): File =
+        File(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "GobanViewer_Blocked"), currentSessionFolderName)
+
+    private fun getOrCreateSessionRejectedDir(): File = synchronized(sessionLock) {
+        getSessionRejectedDirLocked().apply { if (!exists()) mkdirs() }
     }
 
-    private fun getSessionSentDirLocked(): File {
-        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        return File(File(downloadDir, "GobanViewer_Sent"), currentSessionFolderName)
+    private fun getOrCreateSessionSentDir(): File = synchronized(sessionLock) {
+        getSessionSentDirLocked().apply { if (!exists()) mkdirs() }
     }
 
-    private fun getSessionBlockedDirLocked(): File {
-        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        return File(File(downloadDir, "GobanViewer_Blocked"), currentSessionFolderName)
+    private fun getOrCreateSessionBlockedDir(): File = synchronized(sessionLock) {
+        getSessionBlockedDirLocked().apply { if (!exists()) mkdirs() }
     }
 
-    private fun getOrCreateSessionRejectedDir(): File {
-        synchronized(sessionLock) {
-            val dir = getSessionRejectedDirLocked()
-            if (!dir.exists()) {
-                dir.mkdirs()
-            }
-            return dir
-        }
-    }
-
-    private fun getOrCreateSessionSentDir(): File {
-        synchronized(sessionLock) {
-            val dir = getSessionSentDirLocked()
-            if (!dir.exists()) {
-                dir.mkdirs()
-            }
-            return dir
-        }
-    }
-
-    private fun getOrCreateSessionBlockedDir(): File {
-        synchronized(sessionLock) {
-            val dir = getSessionBlockedDirLocked()
-            if (!dir.exists()) {
-                dir.mkdirs()
-            }
-            return dir
-        }
-    }
-
-    private fun createCornerInterpreter(ctx: Context): Interpreter? {
-        val modelAssetName = "board_corner_model.tflite"
+    private fun createCornerInterpreter(
+        ctx: Context,
+        modelAssetName: String = "board_corner_model.tflite"
+    ): Interpreter? {
         return try {
             ctx.assets.openFd(modelAssetName).use { afd ->
                 FileInputStream(afd.fileDescriptor).use { fis ->
@@ -205,6 +208,7 @@ class BoardPipelineManager(
     fun onAbortOrReset() {
         syncDebugSaveFlags()
         interferenceProbe.onAbortOrReset()
+        bulletinBoard.clear()
     }
 
     private fun syncDebugSaveFlags() {
@@ -213,31 +217,158 @@ class BoardPipelineManager(
             field.isAccessible = true
             field.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_INTERFERENCE)
         } catch (_: Exception) {
-            // BorderInterferenceProbe 側のプロパティ仕様が異なる場合は安全にスキップ
         }
     }
 
     fun processBitmap(bitmap: Bitmap) {
-        val tStart = SystemClock.elapsedRealtime()
-        frameCounter++
-        val currentSeq = frameCounter
+        if (isReleased.get() || bitmap.isRecycled) return
+        val cfg = bitmap.config ?: Bitmap.Config.ARGB_8888
+        val seq = submittedSeq.incrementAndGet()
+        val nowMs = SystemClock.elapsedRealtime()
 
-        val rgbaFull = Mat()
-        Utils.bitmapToMat(bitmap, rgbaFull)
+        // 1. 本流用フレームを投入（最新のみ保持）
+        val pipelineCopy = bitmap.copy(cfg, false) ?: return
+        enqueueLatest(
+            lock = pipelineLock,
+            getPending = { pendingPipelineTask },
+            setPending = { pendingPipelineTask = it },
+            getScheduled = { pipelineScheduled },
+            setScheduled = { pipelineScheduled = it },
+            task = FrameTask(seq, pipelineCopy),
+            executor = pipelineExecutor,
+            loop = ::drainPipelineLoop
+        )
 
-        val bgrFull = Mat()
-        when (rgbaFull.channels()) {
-            4 -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_RGBA2BGR)
-            3 -> rgbaFull.copyTo(bgrFull)
-            else -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_GRAY2BGR)
+        // 2. YOLO用は一定間隔でクローンを廃物利用（繁忙時はスキップ）
+        val shouldSampleYolo = synchronized(yoloLock) {
+            if (yoloScheduled || pendingYoloTask != null) {
+                false
+            } else if ((nowMs - lastYoloSampleMs) >= YOLO_SAMPLE_INTERVAL_MS) {
+                lastYoloSampleMs = nowMs
+                true
+            } else {
+                false
+            }
         }
-        rgbaFull.release()
+        if (shouldSampleYolo) {
+            bitmap.copy(cfg, false)?.let { yoloClone ->
+                enqueueLatest(
+                    lock = yoloLock,
+                    getPending = { pendingYoloTask },
+                    setPending = { pendingYoloTask = it },
+                    getScheduled = { yoloScheduled },
+                    setScheduled = { yoloScheduled = it },
+                    task = FrameTask(seq, yoloClone),
+                    executor = yoloExecutor,
+                    loop = ::drainYoloLoop
+                )
+            }
+        }
+    }
 
+    private fun enqueueLatest(
+        lock: Any,
+        getPending: () -> FrameTask?,
+        setPending: (FrameTask?) -> Unit,
+        getScheduled: () -> Boolean,
+        setScheduled: (Boolean) -> Unit,
+        task: FrameTask,
+        executor: java.util.concurrent.ExecutorService,
+        loop: () -> Unit
+    ) {
+        synchronized(lock) {
+            if (isReleased.get()) {
+                if (!task.bitmap.isRecycled) task.bitmap.recycle()
+                return
+            }
+            getPending()?.let { old ->
+                if (!old.bitmap.isRecycled) old.bitmap.recycle()
+            }
+            setPending(task)
+            if (!getScheduled()) {
+                setScheduled(true)
+                executor.execute(loop)
+            }
+        }
+    }
+
+    private fun drainYoloLoop() {
+        while (!isReleased.get()) {
+            val task = synchronized(yoloLock) {
+                val t = pendingYoloTask
+                if (t == null) {
+                    yoloScheduled = false
+                    null
+                } else {
+                    pendingYoloTask = null
+                    t
+                }
+            } ?: break
+
+            try {
+                runYoloOnly(task.bitmap, task.seq)
+            } catch (e: Throwable) {
+                Log.e(TAG, "YoloCornerWorker 例外: seq=${task.seq}", e)
+            } finally {
+                if (!task.bitmap.isRecycled) task.bitmap.recycle()
+            }
+        }
+    }
+
+    private fun runYoloOnly(bitmap: Bitmap, seq: Long) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val bgrFull = bitmapToBgrMat(bitmap)
         try {
             val guideRect = Rect(0, 0, bgrFull.cols(), bgrFull.rows())
-            val detection = cornerDetector?.detectCorners(bgrFull, guideRect)
-            val rawCorners = detection?.corners
+            val corners = cornerDetector?.detectCorners(bgrFull, guideRect)?.corners
+            bulletinBoard.postCorners(seq = seq, timestampMs = nowMs, corners = corners)
+            if (nowMs - lastYoloPostLogMs >= 1000L || corners == null) {
+                lastYoloPostLogMs = nowMs
+                Log.d(TAG, "YOLO_POST seq=$seq corners=${corners?.size ?: 0}")
+            }
+        } finally {
+            bgrFull.release()
+        }
+    }
 
+    private fun drainPipelineLoop() {
+        while (!isReleased.get()) {
+            val task = synchronized(pipelineLock) {
+                val t = pendingPipelineTask
+                if (t == null) {
+                    pipelineScheduled = false
+                    null
+                } else {
+                    pendingPipelineTask = null
+                    t
+                }
+            } ?: break
+
+            try {
+                runPipelineFromBulletin(task.bitmap, task.seq)
+            } catch (e: Throwable) {
+                Log.e(TAG, "BoardPipelineWorker 例外: seq=${task.seq}", e)
+            } finally {
+                if (!task.bitmap.isRecycled) task.bitmap.recycle()
+            }
+        }
+    }
+
+    private fun runPipelineFromBulletin(bitmap: Bitmap, currentSeq: Long) {
+        val tStart = SystemClock.elapsedRealtime()
+        val entry = bulletinBoard.readCorners()
+
+        // 掲示板に未投稿、または期限切れならアイドリング
+        val rawCorners = entry.corners
+        if (rawCorners == null || rawCorners.size != 4) {
+            return
+        }
+        if ((tStart - entry.timestampMs) > CORNER_STALE_MS) {
+            return
+        }
+
+        val bgrFull = bitmapToBgrMat(bitmap)
+        try {
             val validatedCorners = validateAndStabilizeCorners(
                 rawCorners = rawCorners,
                 srcWidth = bgrFull.cols(),
@@ -246,20 +377,24 @@ class BoardPipelineManager(
             )
             if (validatedCorners == null) {
                 rejectedCounter++
-                synchronized(frameLock) {
-                    latestCorners = null
-                }
                 if (DebugConfig.DEBUG_SAVE_REJECTED) {
                     saveRejectedFrame(bgrFull, rawCorners, currentSeq)
                 }
                 if (tStart - lastRejectedLogMs >= 1000L) {
                     lastRejectedLogMs = tStart
-                    Log.w(
-                        TAG,
-                        "不正検出のため破棄: seq=$currentSeq, rejectedTotal=$rejectedCounter, rawCorners=${rawCorners?.size ?: 0}"
-                    )
+                    Log.w(TAG, "不正検出のため破棄: seq=$currentSeq, rejectedTotal=$rejectedCounter")
                 }
                 return
+            }
+
+            val copiedCorners = validatedCorners.map { Point(it.x, it.y) }
+            val jpegBytes = buildPreviewJpeg(bgrFull, validatedCorners)
+
+            // コーナー確定時点で最新枠を先行公開（緑枠描画用）
+            synchronized(frameLock) {
+                latestCorners = copiedCorners
+                latestPreviewJpeg = jpegBytes
+                latestFrameTimestampMs = tStart
             }
 
             val rectifiedBgr = warpBoard(bgrFull, validatedCorners, rectifiedSize)
@@ -268,7 +403,6 @@ class BoardPipelineManager(
                 return
             }
 
-            // 比較観測用に probe は回すが、送信ゲートは CNN 単体とする
             val isProbeInterference = interferenceProbe.observe(
                 rectifiedMat = rectifiedBgr,
                 corners = validatedCorners,
@@ -295,38 +429,59 @@ class BoardPipelineManager(
                     lastInterferenceLogMs = tStart
                     Log.d(
                         TAG,
-                        "INTERFERENCE抑止(CNN): seq=$currentSeq, total=$interferenceCounter, probeShadow=$isProbeInterference, edge=${cnnResult.hitEdge}, max=${"%.3f".format(cnnResult.maxProb)} (BOT_L=${"%.3f".format(cnnResult.leftProb)}, BOT_R=${"%.3f".format(cnnResult.rightProb)}), reason=${cnnResult.reason}"
+                        "INTERFERENCE抑止(CNN): seq=$currentSeq, total=$interferenceCounter, probeShadow=$isProbeInterference, edge=${cnnResult.hitEdge}, max=${"%.3f".format(cnnResult.maxProb)}"
                     )
                 }
                 return
             }
 
             val pngBytes = encodePng(rectifiedBgr)
-            val jpegBytes = buildPreviewJpeg(bgrFull, validatedCorners)
             val elapsed = SystemClock.elapsedRealtime() - tStart
 
             sentCounter++
             if (SAVE_SENT_IMAGES) {
                 saveSentPng(pngBytes, currentSeq, cnnResult.maxProb)
             }
-            Log.d(
-                TAG,
-                "SENT候補更新: seq=$currentSeq, sentTotal=$sentCounter, probeShadow=$isProbeInterference, cnnMax=${"%.3f".format(cnnResult.maxProb)} (L=${"%.3f".format(cnnResult.leftProb)}, R=${"%.3f".format(cnnResult.rightProb)}), elapsed=${elapsed}ms"
-            )
-
             rectifiedBgr.release()
 
             synchronized(frameLock) {
                 latestRectifiedPng = pngBytes
                 latestRectifiedSeq = currentSeq
                 latestPreviewJpeg = jpegBytes
-                latestCorners = validatedCorners.map { Point(it.x, it.y) }
+                latestCorners = copiedCorners
                 latestInferenceMs = elapsed
                 latestFrameTimestampMs = tStart
             }
+            bulletinBoard.publish(
+                CornerBulletinBoard.Snapshot(
+                    seq = currentSeq,
+                    timestampMs = tStart,
+                    corners = copiedCorners,
+                    rectifiedPng = pngBytes,
+                    previewJpeg = jpegBytes,
+                    inferenceMs = elapsed,
+                    sourceModel = "YOLO",
+                    interferenceBlocked = false,
+                    cnnMaxProb = cnnResult.maxProb,
+                    yoloCompareSummary = "YOLO_CLONE(seq=${entry.seq})"
+                )
+            )
         } finally {
             bgrFull.release()
         }
+    }
+
+    private fun bitmapToBgrMat(bitmap: Bitmap): Mat {
+        val rgbaFull = Mat()
+        Utils.bitmapToMat(bitmap, rgbaFull)
+        val bgrFull = Mat()
+        when (rgbaFull.channels()) {
+            4 -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_RGBA2BGR)
+            3 -> rgbaFull.copyTo(bgrFull)
+            else -> Imgproc.cvtColor(rgbaFull, bgrFull, Imgproc.COLOR_GRAY2BGR)
+        }
+        rgbaFull.release()
+        return bgrFull
     }
 
     private fun saveSentPng(pngBytes: ByteArray, seq: Long, maxProb: Float) {
@@ -377,23 +532,17 @@ class BoardPipelineManager(
         if (rawCorners == null || rawCorners.size != 4) {
             return fallbackToRecentCorners(nowMs)
         }
-
         val ordered = orderQuadClockwise(rawCorners) ?: return fallbackToRecentCorners(nowMs)
-
         for (p in ordered) {
             if (p.x.isNaN() || p.y.isNaN() || p.x.isInfinite() || p.y.isInfinite()) {
                 return fallbackToRecentCorners(nowMs)
             }
         }
-
         val area = polygonArea(ordered)
         val frameArea = max(1, srcWidth * srcHeight).toDouble()
-        val minArea = frameArea * MIN_QUAD_AREA_RATIO
-        val maxArea = frameArea * MAX_QUAD_AREA_RATIO
-        if (area < minArea || area > maxArea) {
+        if (area < frameArea * MIN_QUAD_AREA_RATIO || area > frameArea * MAX_QUAD_AREA_RATIO) {
             return fallbackToRecentCorners(nowMs)
         }
-
         for (i in 0 until 4) {
             val p0 = ordered[i]
             val p1 = ordered[(i + 1) % 4]
@@ -401,7 +550,6 @@ class BoardPipelineManager(
                 return fallbackToRecentCorners(nowMs)
             }
         }
-
         val prev = lastValidCorners
         if (prev != null && prev.size == 4 && (nowMs - lastValidTimestampMs) <= 1500L) {
             var maxStep = 0.0
@@ -413,7 +561,6 @@ class BoardPipelineManager(
                 return fallbackToRecentCorners(nowMs)
             }
         }
-
         lastValidCorners = ordered.map { Point(it.x, it.y) }
         lastValidTimestampMs = nowMs
         return ordered
@@ -421,10 +568,7 @@ class BoardPipelineManager(
 
     private fun fallbackToRecentCorners(nowMs: Long): List<Point>? {
         val prev = lastValidCorners ?: return null
-        if ((nowMs - lastValidTimestampMs) <= 800L) {
-            return prev.map { Point(it.x, it.y) }
-        }
-        return null
+        return if ((nowMs - lastValidTimestampMs) <= CORNER_STALE_MS) prev.map { Point(it.x, it.y) } else null
     }
 
     private fun orderQuadClockwise(pts: List<Point>): List<Point>? {
@@ -442,8 +586,7 @@ class BoardPipelineManager(
             }
         }
         val ordered = List(4) { idx -> sorted[(topLeftIdx + idx) % 4] }
-        if (polygonArea(ordered) < 1.0) return null
-        return ordered
+        return if (polygonArea(ordered) < 1.0) null else ordered
     }
 
     private fun polygonArea(pts: List<Point>): Double {
@@ -481,13 +624,11 @@ class BoardPipelineManager(
         }
         val sx = drawMat.cols().toDouble() / max(1, srcBgr.cols())
         val sy = drawMat.rows().toDouble() / max(1, srcBgr.rows())
-
         for (i in 0 until 4) {
             val p0 = Point(corners[i].x * sx, corners[i].y * sy)
             val p1 = Point(corners[(i + 1) % 4].x * sx, corners[(i + 1) % 4].y * sy)
             Imgproc.line(drawMat, p0, p1, org.opencv.core.Scalar(0.0, 255.0, 0.0), 2)
         }
-
         val mob = MatOfByte()
         Imgcodecs.imencode(".jpg", drawMat, mob)
         val bytes = mob.toArray()
@@ -521,6 +662,7 @@ class BoardPipelineManager(
         }
     }
 
+    fun getLatestBulletinSnapshot(): CornerBulletinBoard.Snapshot = bulletinBoard.read()
     fun getLatestRectifiedPng(): ByteArray? = synchronized(frameLock) { latestRectifiedPng }
     fun getLatestRectifiedSeq(): Long = synchronized(frameLock) { latestRectifiedSeq }
     fun getLatestPreviewJpeg(): ByteArray? = synchronized(frameLock) { latestPreviewJpeg }
@@ -529,6 +671,17 @@ class BoardPipelineManager(
     fun getLatestFrameTimestampMs(): Long = synchronized(frameLock) { latestFrameTimestampMs }
 
     fun release() {
+        isReleased.set(true)
+        synchronized(yoloLock) {
+            pendingYoloTask?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            pendingYoloTask = null
+        }
+        synchronized(pipelineLock) {
+            pendingPipelineTask?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            pendingPipelineTask = null
+        }
+        yoloExecutor.shutdownNow()
+        pipelineExecutor.shutdownNow()
         onAbortOrReset()
         interferenceCnnDetector.close()
         cornerInterpreter?.close()
