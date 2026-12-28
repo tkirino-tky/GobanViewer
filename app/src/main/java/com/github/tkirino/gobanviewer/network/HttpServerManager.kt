@@ -15,6 +15,7 @@ class HttpServerManager(
     private val onCommandReceived: (String) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var isRunning = false
     private val executor: ExecutorService = Executors.newCachedThreadPool()
 
@@ -31,14 +32,16 @@ class HttpServerManager(
                     executor.execute { handleClient(socket) }
                 }
             } catch (e: Exception) {
-                Log.e("HttpServer", "サーバーエラー: ${e.message}")
+                if (isRunning) {
+                    Log.e("HttpServer", "サーバーエラー: ${e.message}")
+                }
             }
         }
     }
 
     private fun handleClient(socket: Socket) {
         try {
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             val requestLine = reader.readLine() ?: return
             val tokens = requestLine.split(" ")
             if (tokens.size < 2) {
@@ -49,13 +52,16 @@ class HttpServerManager(
             val method = tokens[0]
             val path = tokens[1]
 
-            var line: String
+            var line: String?
             var contentLength = 0
-            while (reader.readLine().also { line = it } != null && line.isNotEmpty()) {
-                if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = line.substring(15).trim().toIntOrNull() ?: 0
+            while (reader.readLine().also { line = it } != null && line!!.isNotEmpty()) {
+                val current = line!!
+                if (current.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = current.substring(15).trim().toIntOrNull() ?: 0
                 }
             }
+
+            Log.d("HttpServer", "REQ $method $path (len=$contentLength)")
 
             val outputStream = socket.getOutputStream()
 
@@ -87,9 +93,19 @@ class HttpServerManager(
                 }
 
                 method == "POST" && path == "/command" -> {
-                    val bodyChars = CharArray(contentLength)
-                    reader.read(bodyChars)
-                    val body = String(bodyChars)
+                    val body = if (contentLength > 0) {
+                        val buf = CharArray(contentLength)
+                        var total = 0
+                        while (total < contentLength) {
+                            val n = reader.read(buf, total, contentLength - total)
+                            if (n <= 0) break
+                            total += n
+                        }
+                        String(buf, 0, total)
+                    } else {
+                        ""
+                    }
+                    Log.d("HttpServer", "CMD BODY: '$body'")
                     onCommandReceived(body)
                     sendResponse(outputStream, 200, "OK")
                 }
@@ -115,20 +131,19 @@ class HttpServerManager(
             404 -> "HTTP/1.1 404 Not Found"
             else -> "HTTP/1.1 500 Internal Server Error"
         }
-        val bytes = responseString.toByteArray()
+        val bytes = responseString.toByteArray(Charsets.UTF_8)
         val header = "$statusLine\r\n" +
                 "Content-Type: text/plain; charset=UTF-8\r\n" +
                 "Content-Length: ${bytes.size}\r\n\r\n"
-        outputStream.write(header.toByteArray())
+        outputStream.write(header.toByteArray(Charsets.UTF_8))
         outputStream.write(bytes)
     }
 
-    // 修正箇所: def を fun に変更
     fun stop() {
         isRunning = false
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
-        executor.shutdown()
+        executor.shutdownNow()
     }
 }

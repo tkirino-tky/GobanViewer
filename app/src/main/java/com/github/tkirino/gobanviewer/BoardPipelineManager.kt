@@ -44,6 +44,7 @@ class BoardPipelineManager(
 ) {
     companion object {
         private const val TAG = "BoardPipelineManager"
+        private const val YOLO2_MODEL_ASSET = "board_corner_model2.tflite"
         private const val MIN_QUAD_AREA_RATIO = 0.08
         private const val MAX_QUAD_AREA_RATIO = 0.96
         private const val MIN_QUAD_SIDE_PX = 80.0
@@ -62,9 +63,25 @@ class BoardPipelineManager(
         val bitmap: Bitmap
     )
 
+    private data class CalibrationAnchor(
+        val seq: Long,
+        val timestampMs: Long,
+        val bitmap: Bitmap,
+        val yoloCorners: List<Point>
+    )
+
     private val appContext = context.applicationContext
     private val cornerInterpreter: Interpreter? = createCornerInterpreter(appContext, "board_corner_model.tflite")
     private val cornerDetector: YoloCornerDetector? = cornerInterpreter?.let { YoloCornerDetector(it) }
+
+    // 較正専用YOLO2（START受信時の初回1回のみ使用し、完了後は解放/抑止）
+    private var yolo2Interpreter: Interpreter? = null
+    private var yolo2Detector: YoloCornerDetector? = null
+    private val calibrationLock = Any()
+    private var anchorFrame: CalibrationAnchor? = null
+    private var yolo2CalibrationDone: Boolean = false
+    private var yolo2CalibrationInProgress: Boolean = false
+    private var yolo2RatioDenominator: Double? = null
 
     private val interferenceCnnDetector = InterferenceCnnDetector(
         context = appContext,
@@ -99,6 +116,11 @@ class BoardPipelineManager(
     private var yoloScheduled: Boolean = false
     private var lastYoloSampleMs: Long = 0L
     private var lastYoloPostLogMs: Long = 0L
+
+    // 較正専用ワーカー（START受信時に退避フレームへYOLO2を1回だけ実行）
+    private val calibrationExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Yolo2CalibrationWorker").apply { isDaemon = true }
+    }
 
     // 本流：掲示板の最新座標を読んで処理（無ければアイドリング）
     private val pipelineExecutor = Executors.newSingleThreadExecutor { r ->
@@ -202,13 +224,137 @@ class BoardPipelineManager(
     fun onReadyPressed() {
         syncDebugSaveFlags()
         startNewSessionFolder()
+        resetCalibrationStateLocked()
         interferenceProbe.onReadyPressed()
     }
 
     fun onAbortOrReset() {
         syncDebugSaveFlags()
         interferenceProbe.onAbortOrReset()
+        resetCalibrationStateLocked()
         bulletinBoard.clear()
+    }
+
+    /**
+     * PCからSTARTを受信した際に呼ぶ。
+     * 退避しておいた初回YOLO確定フレームをそのままYOLO2へ1回だけ渡し、較正を完結させる。
+     */
+    fun onStartReceived() {
+        if (isReleased.get()) return
+        val anchorToRun: CalibrationAnchor = synchronized(calibrationLock) {
+            if (yolo2CalibrationDone || yolo2CalibrationInProgress) {
+                Log.d(TAG, "YOLO2較正は実行済みまたは進行中のためスキップ")
+                null
+            } else {
+                val current = anchorFrame
+                if (current == null || current.bitmap.isRecycled) {
+                    Log.w(TAG, "START受信時に退避済みYOLOフレームがありません")
+                    null
+                } else {
+                    yolo2CalibrationInProgress = true
+                    current
+                }
+            }
+        } ?: return
+
+        calibrationExecutor.execute {
+            try {
+                runOneShotYolo2Calibration(anchorToRun)
+            } catch (e: Throwable) {
+                Log.e(TAG, "YOLO2較正中に例外が発生: seq=${anchorToRun.seq}", e)
+                synchronized(calibrationLock) {
+                    yolo2CalibrationInProgress = false
+                }
+            }
+        }
+    }
+
+    private fun runOneShotYolo2Calibration(anchor: CalibrationAnchor) {
+        if (isReleased.get()) return
+        val bgrFull = bitmapToBgrMat(anchor.bitmap)
+        try {
+            val interpreter = createCornerInterpreter(appContext, YOLO2_MODEL_ASSET)
+            val detector = interpreter?.let { YoloCornerDetector(it) }
+            if (detector == null) {
+                Log.w(TAG, "YOLO2モデル未配置または読込失敗のため較正をスキップ: $YOLO2_MODEL_ASSET")
+                synchronized(calibrationLock) {
+                    yolo2CalibrationInProgress = false
+                }
+                return
+            }
+
+            val guideRect = Rect(0, 0, bgrFull.cols(), bgrFull.rows())
+            val yolo2Corners = detector.detectCorners(bgrFull, guideRect)?.corners
+            interpreter.close()
+
+            if (yolo2Corners == null || yolo2Corners.size != 4) {
+                Log.w(TAG, "YOLO2較正失敗(4点未検出): seq=${anchor.seq}")
+                synchronized(calibrationLock) {
+                    yolo2CalibrationInProgress = false
+                }
+                return
+            }
+
+            val ratioDenom = computeRatioDenominator(anchor.yoloCorners, yolo2Corners)
+            synchronized(calibrationLock) {
+                yolo2RatioDenominator = ratioDenom
+                yolo2CalibrationDone = true
+                yolo2CalibrationInProgress = false
+                // 較正完了後は退避フレームを破棄してメモリを解放
+                if (!anchor.bitmap.isRecycled) {
+                    anchor.bitmap.recycle()
+                }
+                if (anchorFrame === anchor) {
+                    anchorFrame = null
+                }
+            }
+            Log.i(
+                TAG,
+                "YOLO2較正完了(1回のみ): seq=${anchor.seq}, ratioDenom=${ratioDenom?.let { "%.4f".format(Locale.US, it) } ?: "N/A"}"
+            )
+        } finally {
+            bgrFull.release()
+        }
+    }
+
+    private fun computeRatioDenominator(yoloCorners: List<Point>, yolo2Corners: List<Point>): Double? {
+        val orderedYolo = orderQuadClockwise(yoloCorners) ?: return null
+        val orderedYolo2 = orderQuadClockwise(yolo2Corners) ?: return null
+        val area1 = polygonArea(orderedYolo)
+        val area2 = polygonArea(orderedYolo2)
+        if (area1 <= 1.0 || area2 <= 1.0) return null
+        return kotlin.math.sqrt(area2 / area1)
+    }
+
+    private fun cacheCalibrationAnchorIfNeeded(bitmap: Bitmap, seq: Long, nowMs: Long, corners: List<Point>) {
+        val cfg = bitmap.config ?: Bitmap.Config.ARGB_8888
+        synchronized(calibrationLock) {
+            if (yolo2CalibrationDone || yolo2CalibrationInProgress) return
+            if (anchorFrame != null) return // 最初の確定フレームを保持し、以降は上書きしない
+            val copy = bitmap.copy(cfg, false) ?: return
+            anchorFrame = CalibrationAnchor(
+                seq = seq,
+                timestampMs = nowMs,
+                bitmap = copy,
+                yoloCorners = corners.map { Point(it.x, it.y) }
+            )
+            Log.d(TAG, "初回YOLO確定フレームを較正用に退避: seq=$seq")
+        }
+    }
+
+    private fun resetCalibrationStateLocked() {
+        synchronized(calibrationLock) {
+            anchorFrame?.let {
+                if (!it.bitmap.isRecycled) it.bitmap.recycle()
+            }
+            anchorFrame = null
+            yolo2CalibrationDone = false
+            yolo2CalibrationInProgress = false
+            yolo2RatioDenominator = null
+            yolo2Detector = null
+            yolo2Interpreter?.close()
+            yolo2Interpreter = null
+        }
     }
 
     private fun syncDebugSaveFlags() {
@@ -322,6 +468,12 @@ class BoardPipelineManager(
             val guideRect = Rect(0, 0, bgrFull.cols(), bgrFull.rows())
             val corners = cornerDetector?.detectCorners(bgrFull, guideRect)?.corners
             bulletinBoard.postCorners(seq = seq, timestampMs = nowMs, corners = corners)
+            if (corners != null && corners.size == 4) {
+                val ordered = orderQuadClockwise(corners)
+                if (ordered != null) {
+                    cacheCalibrationAnchorIfNeeded(bitmap, seq, nowMs, ordered)
+                }
+            }
             if (nowMs - lastYoloPostLogMs >= 1000L || corners == null) {
                 lastYoloPostLogMs = nowMs
                 Log.d(TAG, "YOLO_POST seq=$seq corners=${corners?.size ?: 0}")
@@ -669,6 +821,7 @@ class BoardPipelineManager(
     fun getLatestCorners(): List<Point>? = synchronized(frameLock) { latestCorners }
     fun getLatestInferenceMs(): Long = synchronized(frameLock) { latestInferenceMs }
     fun getLatestFrameTimestampMs(): Long = synchronized(frameLock) { latestFrameTimestampMs }
+    fun getYolo2RatioDenominator(): Double? = synchronized(calibrationLock) { yolo2RatioDenominator }
 
     fun release() {
         isReleased.set(true)
@@ -681,6 +834,7 @@ class BoardPipelineManager(
             pendingPipelineTask = null
         }
         yoloExecutor.shutdownNow()
+        calibrationExecutor.shutdownNow()
         pipelineExecutor.shutdownNow()
         onAbortOrReset()
         interferenceCnnDetector.close()

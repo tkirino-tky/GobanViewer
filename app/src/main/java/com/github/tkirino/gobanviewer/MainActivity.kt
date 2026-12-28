@@ -46,6 +46,9 @@ import org.opencv.core.Mat
 import org.opencv.imgcodecs.Imgcodecs
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
 
@@ -74,6 +77,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var networkClient: NetworkClient
 
+    // === READY_BEACON_FIELDS_START ===
+    @Volatile
+    private var isReadyBeaconActive: Boolean = false
+
+    @Volatile
+    private var suppressReadyToastInBeacon: Boolean = false
+
+    private var readyBeaconExecutor: ScheduledExecutorService? = null
+    private var readyBeaconFuture: ScheduledFuture<*>? = null
+    // === READY_BEACON_FIELDS_END ===
+
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted ->
@@ -101,8 +115,14 @@ class MainActivity : ComponentActivity() {
         }
 
         networkClient = NetworkClient { success, message ->
-            Log.d("MainActivity", message)
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            Log.d("MainActivity", "READY送信結果($success): $message")
+            if (!suppressReadyToastInBeacon) {
+                runOnUiThread {
+                    if (!isShuttingDown && !isFinishing && !isDestroyed) {
+                        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         }
 
         httpServerManager = HttpServerManager(
@@ -148,6 +168,10 @@ class MainActivity : ComponentActivity() {
             },
             onCommandReceived = { command ->
                 Log.d("MainActivity", "PCからのコマンド受信: $command")
+                if (command.trim().equals("START", ignoreCase = true)) {
+                    stopReadyBeacon()
+                    pipelineManager.onStartReceived()
+                }
             }
         ).also { it.start() }
 
@@ -405,13 +429,16 @@ class MainActivity : ComponentActivity() {
                                         showIpDialog = true
                                     } else {
                                         pipelineManager.onReadyPressed()
-                                        networkClient.sendReadySignal(savedIp)
+                                        isReadyBeaconActive = true
+                                        sendReadySignal(savedIp, showToast = true)
+                                        startReadyBeacon(savedIp)
                                         isStreaming = true
                                     }
                                 }
                             },
                             onLongClick = {
                                 if (isStreaming) {
+                                    stopReadyBeacon()
                                     pipelineManager.onAbortOrReset()
                                     isStreaming = false
                                     Toast.makeText(
@@ -500,8 +527,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun sendReadySignal(ip: String, showToast: Boolean) {
+        suppressReadyToastInBeacon = !showToast
+        try {
+            networkClient.sendReadySignal(ip)
+        } catch (e: Exception) {
+            Log.w("MainActivity", "READY送信失敗: ${e.message}")
+        }
+    }
+
+    private fun startReadyBeacon(ip: String) {
+        stopReadyBeacon()
+        isReadyBeaconActive = true
+        val exec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "ReadyBeacon").apply { isDaemon = true }
+        }
+        readyBeaconExecutor = exec
+        readyBeaconFuture = exec.scheduleWithFixedDelay({
+            if (isShuttingDown || !isReadyBeaconActive) return@scheduleWithFixedDelay
+            sendReadySignal(ip, showToast = false)
+        }, 2500L, 2500L, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopReadyBeacon() {
+        isReadyBeaconActive = false
+        readyBeaconFuture?.cancel(false)
+        readyBeaconFuture = null
+        readyBeaconExecutor?.shutdownNow()
+        readyBeaconExecutor = null
+        suppressReadyToastInBeacon = false
+    }
+
     override fun onDestroy() {
         isShuttingDown = true
+        stopReadyBeacon()
         httpServerManager?.stop()
         pipelineManager.release()
         cameraExecutor.shutdown()
