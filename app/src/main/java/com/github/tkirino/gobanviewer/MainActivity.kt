@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.github.tkirino.gobanviewer.camera.CameraManager
+import com.github.tkirino.gobanviewer.network.FramePushManager
 import com.github.tkirino.gobanviewer.network.HttpServerManager
 import com.github.tkirino.gobanviewer.network.NetworkClient
 import com.github.tkirino.gobanviewer.ui.theme.GobanViewerTheme
@@ -76,6 +77,10 @@ class MainActivity : ComponentActivity() {
     private val KEY_PC_IP = "saved_pc_ip"
 
     private lateinit var networkClient: NetworkClient
+    private lateinit var framePushManager: FramePushManager
+
+    @Volatile
+    private var lastReadyIp: String = ""
 
     // === READY_BEACON_FIELDS_START ===
     @Volatile
@@ -124,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        framePushManager = FramePushManager(networkClient)
 
         httpServerManager = HttpServerManager(
             port = 8080,
@@ -169,8 +175,15 @@ class MainActivity : ComponentActivity() {
             onCommandReceived = { command ->
                 Log.d("MainActivity", "PCからのコマンド受信: $command")
                 if (command.trim().equals("START", ignoreCase = true)) {
+                    Log.i("MainActivity", "CMD_START_ENTER: stopReadyBeacon & onStartReceived")
                     stopReadyBeacon()
                     pipelineManager.onStartReceived()
+                    framePushManager.setTargetIp(lastReadyIp)
+                    framePushManager.start(
+                        getSeq = { pipelineManager.getLatestRectifiedSeq() },
+                        getPng = { pipelineManager.getLatestRectifiedPng() },
+                        isStopped = { isShuttingDown }
+                    )
                 }
             }
         ).also { it.start() }
@@ -428,6 +441,7 @@ class MainActivity : ComponentActivity() {
                                         tempIpInput = ""
                                         showIpDialog = true
                                     } else {
+                                        lastReadyIp = savedIp.trim()
                                         pipelineManager.onReadyPressed()
                                         isReadyBeaconActive = true
                                         sendReadySignal(savedIp, showToast = true)
@@ -438,6 +452,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onLongClick = {
                                 if (isStreaming) {
+                                    framePushManager.stop()
                                     stopReadyBeacon()
                                     pipelineManager.onAbortOrReset()
                                     isStreaming = false
@@ -560,6 +575,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         isShuttingDown = true
+        framePushManager.stop()
         stopReadyBeacon()
         httpServerManager?.stop()
         pipelineManager.release()

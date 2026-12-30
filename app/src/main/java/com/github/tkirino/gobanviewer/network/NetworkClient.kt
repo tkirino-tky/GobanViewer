@@ -11,11 +11,17 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class NetworkClient(
     private val onResponseCallback: (Boolean, String) -> Unit
 ) {
     private val httpClient = OkHttpClient()
+    private val uploadClient = httpClient.newBuilder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .writeTimeout(3000, TimeUnit.MILLISECONDS)
+        .readTimeout(3000, TimeUnit.MILLISECONDS)
+        .build()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
@@ -48,5 +54,30 @@ class NetworkClient(
                 }
             }
         })
+    }
+
+    /**
+     * 干渉チェックCNNを通過した 1000x1000 PNG を PC へ同期 POST する（500ms ワーカーから呼ぶ用）
+     */
+    fun postApprovedPng(
+        targetIp: String,
+        pngBytes: ByteArray,
+        path: String = "/upload"
+    ): Boolean {
+        if (targetIp.isBlank() || pngBytes.isEmpty()) return false
+        val pcUrl = "http://$targetIp:8080$path"
+        val requestBody = pngBytes.toRequestBody("image/png".toMediaType())
+        val request = Request.Builder()
+            .url(pcUrl)
+            .post(requestBody)
+            .build()
+
+        return try {
+            uploadClient.newCall(request).execute().use { response ->
+                response.isSuccessful
+            }
+        } catch (_: IOException) {
+            false
+        }
     }
 }

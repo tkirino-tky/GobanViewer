@@ -588,6 +588,7 @@ class BoardPipelineManager(
             }
 
             val pngBytes = encodePng(rectifiedBgr)
+            Log.d(TAG, "RECTIFIED_READY seq=$currentSeq bytes=${pngBytes.size} sentCounter=$sentCounter")
             val elapsed = SystemClock.elapsedRealtime() - tStart
 
             sentCounter++
