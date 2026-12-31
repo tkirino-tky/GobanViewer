@@ -14,8 +14,17 @@ object DebugConfig {
     var DEBUG_SAVE_REJECTED: Boolean = false
 
     // 5) 盤面外周・遮蔽（interference）検知画像の保存デバッグフラグ
-    var DEBUG_SAVE_INTERFERENCE: Boolean = false
+    var DEBUG_SAVE_INTERFERENCE: Boolean = true
 
     // 6) 下端木部帯の時空図画像（bottom_spacetime.png）の保存デバッグフラグ
-    var DEBUG_SAVE_BOTTOM_SPACETIME: Boolean = true
+    var DEBUG_SAVE_BOTTOM_SPACETIME: Boolean = false
+
+    // 7) 干渉CNNでブロックされた矩形化画像の保存デバッグフラグ（Download/GobanViewer_Blocked）
+    var DEBUG_SAVE_BLOCKED: Boolean = true
+
+    // 8) 送信候補（合格）矩形化PNGの保存デバッグフラグ（Download/GobanViewer_Sent）
+    var DEBUG_SAVE_SENT: Boolean = false
+
+    // 9) 外周干渉プローブのCSVログ出力フラグ（Download/GobanViewer_Interference/.../interference_log.csv）
+    var DEBUG_SAVE_INTERFERENCE_LOG: Boolean = false
 }

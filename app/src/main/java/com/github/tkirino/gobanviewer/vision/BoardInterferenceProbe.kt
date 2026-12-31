@@ -30,8 +30,9 @@ class BorderInterferenceProbe(
     private val segDistSqThreshold: Double = 3500.0,
     private val minChangedSegments: Int = 3,
     private val singleChangeConfirmFrames: Int = 2,
-    private val saveInterferenceImage: Boolean = true,
-    private val saveBottomSpacetime: Boolean = true
+    private val saveInterferenceImage: Boolean = false,
+    private val saveBottomSpacetime: Boolean = false,
+    private val saveInterferenceCsv: Boolean = false
 ) {
     companion object {
         private const val TAG = "BorderInterferenceProbe"
@@ -92,7 +93,9 @@ class BorderInterferenceProbe(
         logDir = null
         csvFile = null
         headerWritten = false
-        ensureLogDirLocked()
+        if (saveInterferenceCsv || saveInterferenceImage || saveBottomSpacetime) {
+            ensureLogDirLocked(createCsv = saveInterferenceCsv)
+        }
     }
 
     fun onReadyPressed() {
@@ -111,7 +114,7 @@ class BorderInterferenceProbe(
             startNewSessionLocked()
             Log.d(
                 TAG,
-                "READY基準リセット(木部帯): borderThickness=$borderThickness, skip=$skipFramesAfterReady, warmup=$warmupFrames, segThrSq=$segDistSqThreshold, minSegs=$minChangedSegments, singleStreak=$singleChangeConfirmFrames, saveImg=$saveInterferenceImage, spacetime=$saveBottomSpacetime, log=${csvFile?.absolutePath}"
+                "READY基準リセット(木部帯): borderThickness=$borderThickness, skip=$skipFramesAfterReady, warmup=$warmupFrames, segThrSq=$segDistSqThreshold, minSegs=$minChangedSegments, singleStreak=$singleChangeConfirmFrames, saveImg=$saveInterferenceImage, spacetime=$saveBottomSpacetime, saveCsv=$saveInterferenceCsv, log=${csvFile?.absolutePath}"
             )
         }
     }
@@ -133,16 +136,23 @@ class BorderInterferenceProbe(
         }
     }
 
-    private fun ensureLogDirLocked() {
-        if (logDir != null && csvFile != null) return
-        try {
-            val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val dir = File(File(downloadDir, "GobanViewer_Interference"), currentSessionFolderName)
-            if (!dir.exists()) {
-                dir.mkdirs()
+    private fun ensureLogDirLocked(createCsv: Boolean = saveInterferenceCsv) {
+        if (logDir == null) {
+            try {
+                val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val dir = File(File(downloadDir, "GobanViewer_Interference"), currentSessionFolderName)
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                logDir = dir
+            } catch (e: Exception) {
+                Log.e(TAG, "ログディレクトリ初期化エラー", e)
+                return
             }
-            logDir = dir
-
+        }
+        if (!createCsv || csvFile != null) return
+        try {
+            val dir = logDir ?: return
             val file = File(dir, "interference_log.csv")
             csvFile = file
             if (!headerWritten) {
@@ -154,7 +164,7 @@ class BorderInterferenceProbe(
                 headerWritten = true
             }
         } catch (e: Exception) {
-            Log.e(TAG, "ログディレクトリ・CSV初期化エラー", e)
+            Log.e(TAG, "CSV初期化エラー", e)
         }
     }
 
@@ -218,7 +228,6 @@ class BorderInterferenceProbe(
         val row = Mat()
         Core.hconcat(listOf(band, sep, diffRef, sep, diffPrev), row)
 
-        // 左端に連番を焼き込み、元フレームと照合しやすくする
         Imgproc.putText(
             row,
             seq.toString(),
@@ -246,7 +255,7 @@ class BorderInterferenceProbe(
             clearSpacetimeBuffersLocked()
             return
         }
-        ensureLogDirLocked()
+        ensureLogDirLocked(createCsv = false)
         val dir = logDir
         if (dir != null) {
             val outMat = Mat()
@@ -270,7 +279,7 @@ class BorderInterferenceProbe(
 
     private fun saveInterferenceMatLocked(mat: Mat, seq: Long, frameMs: Long) {
         if (!saveInterferenceImage || mat.empty()) return
-        ensureLogDirLocked()
+        ensureLogDirLocked(createCsv = false)
         val dir = logDir ?: return
         try {
             val encodeMat = Mat()
@@ -309,7 +318,8 @@ class BorderInterferenceProbe(
         maxSegDistSq: Double,
         totalDistSq: Double
     ) {
-        ensureLogDirLocked()
+        if (!saveInterferenceCsv) return
+        ensureLogDirLocked(createCsv = true)
         val file = csvFile ?: return
         try {
             FileWriter(file, true).use { fw ->
@@ -457,9 +467,6 @@ class BorderInterferenceProbe(
         return outList.toDoubleArray()
     }
 
-    /**
-     * @return true のとき INTERFERENCE と判定された
-     */
     fun observe(
         rectifiedMat: Mat,
         corners: List<Point>?,

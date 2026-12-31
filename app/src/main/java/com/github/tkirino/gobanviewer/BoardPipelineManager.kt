@@ -6,8 +6,9 @@ import android.graphics.Bitmap
 import android.os.Environment
 import android.os.SystemClock
 import android.util.Log
-import com.github.tkirino.gobanreader.vision.YoloCornerDetector
+import com.github.tkirino.gobanviewer.vision.YoloCornerDetector
 import com.github.tkirino.gobanviewer.config.DebugConfig
+import com.github.tkirino.gobanviewer.diagnostics.YoloReadyEdgeWatcher
 import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -50,12 +51,15 @@ class BoardPipelineManager(
         private const val MIN_QUAD_SIDE_PX = 80.0
         private const val MAX_CORNER_STEP_PX = 180.0
         private const val CORNER_STALE_MS = 5000L
-        private const val YOLO_SAMPLE_INTERVAL_MS = 250L
+
+        // 掲示板運用前提のYOLOサンプリング制御
+        private const val YOLO_NORMAL_INTERVAL_MS = 10_000L
+        private const val YOLO_RETRY_INTERVAL_MS = 500L
+        private const val YOLO_DEGRADED_THRESHOLD_MS = 10_000L
+
         private const val GRID_SPAN_UNITS = 19.5
         private const val WOOD_BAND_UNITS = 0.5
         private const val CNN_THRESHOLD = 0.3f
-        private const val SAVE_SENT_IMAGES = false
-        private const val SAVE_BLOCKED_IMAGES = false
     }
 
     private data class FrameTask(
@@ -100,14 +104,15 @@ class BoardPipelineManager(
         minChangedSegments = 3,
         singleChangeConfirmFrames = 2,
         saveInterferenceImage = DebugConfig.DEBUG_SAVE_INTERFERENCE,
-        saveBottomSpacetime = true
+        saveBottomSpacetime = DebugConfig.DEBUG_SAVE_BOTTOM_SPACETIME,
+        saveInterferenceCsv = DebugConfig.DEBUG_SAVE_INTERFERENCE_LOG
     )
 
     private val bulletinBoard = CornerBulletinBoard()
     private val isReleased = AtomicBoolean(false)
     private val submittedSeq = AtomicLong(0L)
 
-    // YOLO：本流から一定間隔で渡されたクローンを廃物利用して掲示板へ書くだけ
+    // YOLO：通常は10秒間隔、失敗時のみ短縮間隔で再試行し、10秒以上続けばへたり判定
     private val yoloExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "YoloCornerWorker").apply { isDaemon = true }
     }
@@ -116,6 +121,15 @@ class BoardPipelineManager(
     private var yoloScheduled: Boolean = false
     private var lastYoloSampleMs: Long = 0L
     private var lastYoloPostLogMs: Long = 0L
+    private var yoloHasEverSucceeded: Boolean = false
+    private var lastYoloSuccessMs: Long = 0L
+    private var yoloFailureStartMs: Long = 0L
+    private var yoloConsecutiveFailures: Int = 0
+    private var yoloDegradedLogged: Boolean = false
+
+    @Volatile
+    var isYoloDegraded: Boolean = false
+        private set
 
     // 較正専用ワーカー（START受信時に退避フレームへYOLO2を1回だけ実行）
     private val calibrationExecutor = Executors.newSingleThreadExecutor { r ->
@@ -163,12 +177,12 @@ class BoardPipelineManager(
                 if (!dir.exists()) dir.mkdirs()
                 Log.d(TAG, "Rejected画像セッション保存先: ${dir.absolutePath}")
             }
-            if (SAVE_SENT_IMAGES) {
+            if (DebugConfig.DEBUG_SAVE_SENT) {
                 val sentDir = getSessionSentDirLocked()
                 if (!sentDir.exists()) sentDir.mkdirs()
                 Log.d(TAG, "合格(送信候補)画像セッション保存先: ${sentDir.absolutePath}")
             }
-            if (SAVE_BLOCKED_IMAGES) {
+            if (DebugConfig.DEBUG_SAVE_BLOCKED) {
                 val blockedDir = getSessionBlockedDirLocked()
                 if (!blockedDir.exists()) blockedDir.mkdirs()
                 Log.d(TAG, "不合格(ブロック)画像セッション保存先: ${blockedDir.absolutePath}")
@@ -225,6 +239,7 @@ class BoardPipelineManager(
         syncDebugSaveFlags()
         startNewSessionFolder()
         resetCalibrationStateLocked()
+        resetYoloHealthState()
         interferenceProbe.onReadyPressed()
     }
 
@@ -232,13 +247,22 @@ class BoardPipelineManager(
         syncDebugSaveFlags()
         interferenceProbe.onAbortOrReset()
         resetCalibrationStateLocked()
+        resetYoloHealthState()
         bulletinBoard.clear()
     }
 
-    /**
-     * PCからSTARTを受信した際に呼ぶ。
-     * 退避しておいた初回YOLO確定フレームをそのままYOLO2へ1回だけ渡し、較正を完結させる。
-     */
+    private fun resetYoloHealthState() {
+        synchronized(yoloLock) {
+            lastYoloSampleMs = 0L
+            yoloHasEverSucceeded = false
+            lastYoloSuccessMs = 0L
+            yoloFailureStartMs = 0L
+            yoloConsecutiveFailures = 0
+            yoloDegradedLogged = false
+            isYoloDegraded = false
+        }
+    }
+
     fun onStartReceived() {
         if (isReleased.get()) return
         val anchorToRun: CalibrationAnchor = synchronized(calibrationLock) {
@@ -300,7 +324,6 @@ class BoardPipelineManager(
                 yolo2RatioDenominator = ratioDenom
                 yolo2CalibrationDone = true
                 yolo2CalibrationInProgress = false
-                // 較正完了後は退避フレームを破棄してメモリを解放
                 if (!anchor.bitmap.isRecycled) {
                     anchor.bitmap.recycle()
                 }
@@ -330,7 +353,7 @@ class BoardPipelineManager(
         val cfg = bitmap.config ?: Bitmap.Config.ARGB_8888
         synchronized(calibrationLock) {
             if (yolo2CalibrationDone || yolo2CalibrationInProgress) return
-            if (anchorFrame != null) return // 最初の確定フレームを保持し、以降は上書きしない
+            if (anchorFrame != null) return
             val copy = bitmap.copy(cfg, false) ?: return
             anchorFrame = CalibrationAnchor(
                 seq = seq,
@@ -359,9 +382,17 @@ class BoardPipelineManager(
 
     private fun syncDebugSaveFlags() {
         try {
-            val field = BorderInterferenceProbe::class.java.getDeclaredField("saveInterferenceImage")
-            field.isAccessible = true
-            field.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_INTERFERENCE)
+            val imgField = BorderInterferenceProbe::class.java.getDeclaredField("saveInterferenceImage")
+            imgField.isAccessible = true
+            imgField.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_INTERFERENCE)
+
+            val stField = BorderInterferenceProbe::class.java.getDeclaredField("saveBottomSpacetime")
+            stField.isAccessible = true
+            stField.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_BOTTOM_SPACETIME)
+
+            val csvField = BorderInterferenceProbe::class.java.getDeclaredField("saveInterferenceCsv")
+            csvField.isAccessible = true
+            csvField.setBoolean(interferenceProbe, DebugConfig.DEBUG_SAVE_INTERFERENCE_LOG)
         } catch (_: Exception) {
         }
     }
@@ -372,7 +403,6 @@ class BoardPipelineManager(
         val seq = submittedSeq.incrementAndGet()
         val nowMs = SystemClock.elapsedRealtime()
 
-        // 1. 本流用フレームを投入（最新のみ保持）
         val pipelineCopy = bitmap.copy(cfg, false) ?: return
         enqueueLatest(
             lock = pipelineLock,
@@ -385,15 +415,18 @@ class BoardPipelineManager(
             loop = ::drainPipelineLoop
         )
 
-        // 2. YOLO用は一定間隔でクローンを廃物利用（繁忙時はスキップ）
         val shouldSampleYolo = synchronized(yoloLock) {
             if (yoloScheduled || pendingYoloTask != null) {
                 false
-            } else if ((nowMs - lastYoloSampleMs) >= YOLO_SAMPLE_INTERVAL_MS) {
-                lastYoloSampleMs = nowMs
-                true
             } else {
-                false
+                val inRetryMode = !yoloHasEverSucceeded || yoloFailureStartMs != 0L
+                val intervalMs = if (inRetryMode) YOLO_RETRY_INTERVAL_MS else YOLO_NORMAL_INTERVAL_MS
+                if (lastYoloSampleMs == 0L || (nowMs - lastYoloSampleMs) >= intervalMs) {
+                    lastYoloSampleMs = nowMs
+                    true
+                } else {
+                    false
+                }
             }
         }
         if (shouldSampleYolo) {
@@ -455,6 +488,7 @@ class BoardPipelineManager(
                 runYoloOnly(task.bitmap, task.seq)
             } catch (e: Throwable) {
                 Log.e(TAG, "YoloCornerWorker 例外: seq=${task.seq}", e)
+                recordYoloFailure(task.seq, SystemClock.elapsedRealtime(), "exception:${e.javaClass.simpleName}")
             } finally {
                 if (!task.bitmap.isRecycled) task.bitmap.recycle()
             }
@@ -467,19 +501,74 @@ class BoardPipelineManager(
         try {
             val guideRect = Rect(0, 0, bgrFull.cols(), bgrFull.rows())
             val corners = cornerDetector?.detectCorners(bgrFull, guideRect)?.corners
+            val isReady = corners != null && corners.size == 4
+
             bulletinBoard.postCorners(seq = seq, timestampMs = nowMs, corners = corners)
-            if (corners != null && corners.size == 4) {
+            YoloReadyEdgeWatcher.shared.onBulletinUpdate(
+                frameId = seq,
+                yoloReady = isReady,
+                boxCount = corners?.size ?: 0,
+                topScore = if (isReady) 1.0f else 0.0f,
+                reason = if (isReady) "yolo_ok" else "yolo_no_corners"
+            )
+
+            if (isReady) {
                 val ordered = orderQuadClockwise(corners)
                 if (ordered != null) {
                     cacheCalibrationAnchorIfNeeded(bitmap, seq, nowMs, ordered)
                 }
+                recordYoloSuccess(seq, nowMs)
+            } else {
+                recordYoloFailure(seq, nowMs, "no_corners")
             }
-            if (nowMs - lastYoloPostLogMs >= 1000L || corners == null) {
+
+            if (nowMs - lastYoloPostLogMs >= 1000L || !isReady) {
                 lastYoloPostLogMs = nowMs
-                Log.d(TAG, "YOLO_POST seq=$seq corners=${corners?.size ?: 0}")
+                Log.d(
+                    TAG,
+                    "YOLO_POST seq=$seq ready=$isReady corners=${corners?.size ?: 0} degraded=$isYoloDegraded"
+                )
             }
         } finally {
             bgrFull.release()
+        }
+    }
+
+    private fun recordYoloSuccess(seq: Long, nowMs: Long) {
+        synchronized(yoloLock) {
+            val hadFailures = yoloFailureStartMs != 0L || isYoloDegraded
+            val downMs = if (yoloFailureStartMs != 0L) nowMs - yoloFailureStartMs else 0L
+            yoloHasEverSucceeded = true
+            lastYoloSuccessMs = nowMs
+            yoloFailureStartMs = 0L
+            yoloConsecutiveFailures = 0
+            yoloDegradedLogged = false
+            isYoloDegraded = false
+            if (hadFailures) {
+                Log.i(TAG, "YOLO_RECOVERED seq=$seq downMs=${downMs}ms -> 10s間隔へ復帰")
+            }
+        }
+    }
+
+    private fun recordYoloFailure(seq: Long, nowMs: Long, reason: String) {
+        synchronized(yoloLock) {
+            if (yoloFailureStartMs == 0L) {
+                yoloFailureStartMs = nowMs
+                Log.w(TAG, "YOLO_MISS_START seq=$seq reason=$reason -> ${YOLO_RETRY_INTERVAL_MS}ms間隔へ短縮")
+            }
+            yoloConsecutiveFailures++
+            val failDurationMs = nowMs - yoloFailureStartMs
+            if (failDurationMs >= YOLO_DEGRADED_THRESHOLD_MS) {
+                isYoloDegraded = true
+                if (!yoloDegradedLogged) {
+                    yoloDegradedLogged = true
+                    Log.e(
+                        TAG,
+                        "YOLO_DEGRADED seq=$seq failDurationMs=${failDurationMs}ms " +
+                                "failures=$yoloConsecutiveFailures reason=$reason (YOLOへたり判定)"
+                    )
+                }
+            }
         }
     }
 
@@ -510,7 +599,6 @@ class BoardPipelineManager(
         val tStart = SystemClock.elapsedRealtime()
         val entry = bulletinBoard.readCorners()
 
-        // 掲示板に未投稿、または期限切れならアイドリング
         val rawCorners = entry.corners
         if (rawCorners == null || rawCorners.size != 4) {
             return
@@ -542,7 +630,6 @@ class BoardPipelineManager(
             val copiedCorners = validatedCorners.map { Point(it.x, it.y) }
             val jpegBytes = buildPreviewJpeg(bgrFull, validatedCorners)
 
-            // コーナー確定時点で最新枠を先行公開（緑枠描画用）
             synchronized(frameLock) {
                 latestCorners = copiedCorners
                 latestPreviewJpeg = jpegBytes
@@ -565,7 +652,7 @@ class BoardPipelineManager(
 
             if (cnnResult.blocked) {
                 interferenceCounter++
-                if (SAVE_BLOCKED_IMAGES) {
+                if (DebugConfig.DEBUG_SAVE_BLOCKED) {
                     saveBlockedJpg(
                         srcBgr = rectifiedBgr,
                         seq = currentSeq,
@@ -592,7 +679,7 @@ class BoardPipelineManager(
             val elapsed = SystemClock.elapsedRealtime() - tStart
 
             sentCounter++
-            if (SAVE_SENT_IMAGES) {
+            if (DebugConfig.DEBUG_SAVE_SENT) {
                 saveSentPng(pngBytes, currentSeq, cnnResult.maxProb)
             }
             rectifiedBgr.release()

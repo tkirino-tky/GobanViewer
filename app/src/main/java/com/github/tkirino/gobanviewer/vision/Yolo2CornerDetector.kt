@@ -1,4 +1,4 @@
-package com.github.tkirino.gobanreader.vision
+package com.github.tkirino.gobanviewer.vision
 
 import android.graphics.Bitmap
 import android.util.Log
